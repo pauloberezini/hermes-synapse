@@ -201,6 +201,7 @@ export interface ApprovalSummary {
   created_at: string;
   resolved_at?: string | null;
   resolver_note?: string | null;
+  approver?: string | null;
   bundle_hash?: string;
   flags?: string[];
 }

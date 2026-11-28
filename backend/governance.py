@@ -460,6 +460,7 @@ class ApprovalQueue:
             d["bundle_hash"] = d["bundle_hash"] or ""
             d["payload"] = ApprovalQueue._mask_payload(d.get("payload"))
             result.append(d)
+        ApprovalQueue._with_approver(result)
         return result
 
     @staticmethod
@@ -495,6 +496,7 @@ class ApprovalQueue:
             d["bundle_hash"] = d["bundle_hash"] or ""
             d["payload"] = ApprovalQueue._mask_payload(d.get("payload"))
             result.append(d)
+        ApprovalQueue._with_approver(result)
         return result
 
     @staticmethod
@@ -524,7 +526,39 @@ class ApprovalQueue:
         detail["bundle"] = json.loads(raw) if raw else None
         detail["agent_name"] = ApprovalQueue._agent_name(raw)
         detail["payload"] = ApprovalQueue._mask_payload(detail.get("payload"))
+        ApprovalQueue._with_approver([detail])
         return detail
+
+    @staticmethod
+    def _approvers_by_request(request_ids: list[int]) -> dict[int, str]:
+        """actor_subject of the APPROVED/REJECTED decision_log row, if any."""
+        if not request_ids:
+            return {}
+        from backend.database import _get_backend
+
+        backend = _get_backend()
+        placeholders = ", ".join("?" * len(request_ids))
+        sql = backend.translate_placeholder(
+            "SELECT request_id, actor_subject FROM approval_decisions "
+            f"WHERE request_id IN ({placeholders}) AND event IN ('APPROVED', 'REJECTED')"
+        )
+        with backend.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, tuple(int(i) for i in request_ids))
+            rows = cursor.fetchall()
+        return {int(row[0]): str(row[1]) for row in rows}
+
+    @staticmethod
+    def _with_approver(rows: list[dict]) -> None:
+        """Attach read-only ``approver`` from the decision log. PENDING stays None."""
+        ids = [
+            int(row["id"])
+            for row in rows
+            if row.get("status") and row["status"] != ApprovalQueue.STATUS_PENDING
+        ]
+        found = ApprovalQueue._approvers_by_request(ids) if ids else {}
+        for row in rows:
+            row["approver"] = found.get(int(row["id"]))
 
     @staticmethod
     def _agent_name(raw_bundle: str | None) -> str:

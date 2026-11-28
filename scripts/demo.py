@@ -16,8 +16,10 @@ import argparse
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,6 +98,8 @@ class DemoResult:
     events: list[tuple[int, str, str]] = field(default_factory=list)
     export_path: Path | None = None
     tamper_path: Path | None = None
+    signed_export_path: Path | None = None
+    signed_ok: str = ""
 
 
 def demo_db_path(explicit: Path | None = None) -> Path:
@@ -131,6 +135,7 @@ def reset_demo(path: Path | None = None) -> Path:
     if folder.exists():
         for zip_path in folder.glob("*.zip"):
             zip_path.unlink(missing_ok=True)
+        (folder / "export.signed.json").unlink(missing_ok=True)
     return db_path
 
 
@@ -243,6 +248,44 @@ def _verify_zip(path: Path, pin: str | None = None) -> subprocess.CompletedProce
     return subprocess.run(argv, capture_output=True, text=True, check=False)
 
 
+def _verify_signed_json(path: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    return subprocess.run(
+        [sys.executable, "-m", "hermes_audit_verify", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(_ROOT),
+        env=env,
+    )
+
+
+def ensure_demo_signing_key(log: Log = print) -> Path:
+    """Use an existing install key, or mint a 0600 ephemeral key in a temp dir.
+
+    Never writes a key into the repo. ``HERMES_AUDIT_KEY_PATH`` wins when set.
+    """
+    from backend.audit_signing import ensure_install_key, key_path, reset_for_tests
+
+    env_path = os.environ.get("HERMES_AUDIT_KEY_PATH", "").strip()
+    if env_path:
+        path = Path(env_path)
+    elif key_path().is_file():
+        path = key_path()
+    else:
+        tmp = Path(tempfile.mkdtemp(prefix="hermes-demo-audit-"))
+        path = tmp / "audit_ed25519.key"
+        os.environ["HERMES_AUDIT_KEY_PATH"] = str(path)
+        log(f"[demo] no signing key present; ephemeral 0600 key in {tmp}")
+    reset_for_tests()
+    ensure_install_key()
+    mode = path.stat().st_mode & 0o777
+    if mode != 0o600:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    return path
+
+
 def _decision_events() -> list[tuple[int, str, str]]:
     from backend.database import _execute
 
@@ -288,6 +331,7 @@ def run_demo_flow(
     log("[demo] real modules: gate_tool, HIGH_RISK_TOOLS, ApprovalQueue, decision_log")
     log("[demo] mocked: backend.tools.execute_command, sandbox HTTP POST")
     log("[demo] there is no send_payment tool; export is execute_command, code is execute_code")
+    ensure_demo_signing_key(log)
 
     command_mock = MagicMock(return_value=json.dumps({"stdout": "should-never-run"}))
     sandbox_mock = MagicMock(return_value=_sandbox_ok())
@@ -408,6 +452,16 @@ def run_demo_flow(
         if offline.returncode != 0:
             raise RuntimeError(offline.stderr or "offline verify failed")
 
+        beat("5:10  Signed JSON export + hermes_audit_verify")
+        signed_blob, _signed_name = dl.export_signed_bundle()
+        signed_path = out_dir / "export.signed.json"
+        signed_path.write_bytes(signed_blob)
+        log(f"[demo] signed export {signed_path.name} (Ed25519 checkpoints)")
+        signed = _verify_signed_json(signed_path)
+        log(f"[demo] hermes_audit_verify {(signed.stdout or signed.stderr).strip()}")
+        if signed.returncode != 0:
+            raise RuntimeError(signed.stderr or "signed verify failed")
+
         beat("5:40  Tamper one record — verification breaks")
         tamper_path = out_dir / "decisions.tampered.zip"
         tampered_seq = _tamper_zip(export_path, tamper_path)
@@ -447,6 +501,8 @@ def run_demo_flow(
         events=events,
         export_path=export_path,
         tamper_path=tamper_path,
+        signed_export_path=signed_path,
+        signed_ok=(signed.stdout or "").strip(),
     )
 
 

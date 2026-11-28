@@ -1,6 +1,6 @@
 ---
 title: 7-minute demo stand
-description: One-command scripted walkthrough of gate_tool, payload-bound approve/reject, and offline SHA-256 decision-log verification. No LLM keys.
+description: One-command scripted walkthrough of gate_tool, approve/reject tied to the exact tool call and arguments and usable once, and offline SHA-256 decision-log verification. No LLM keys.
 ---
 
 # 7-minute demo stand
@@ -15,7 +15,7 @@ Live dashboard clicks are **optional** and labeled. They need Compose plus a mod
 
 ## Honesty label (say this first)
 
-- **Real:** `HIGH_RISK_TOOLS`, `gate_tool`, `ApprovalQueue` (one-time, payload-bound), SHA-256 hash-chained `approval_decisions`. Offline check goes through `scripts/demo_verify.py` (today a thin wrap of the hash-chain CLI).
+- **Real:** `HIGH_RISK_TOOLS`, `gate_tool`, `ApprovalQueue` (one-time, tied to the exact tool call and arguments), SHA-256 hash-chained `approval_decisions`. Offline check goes through `scripts/demo_verify.py` (today a thin wrap of the hash-chain CLI).
 - **Scripted:** the "agent" is `scripts/demo.py`, not Jarvis + an LLM.
 - **Mocked:** shell and sandbox HTTP. The reject payload is a customer-CSV POST to `exports.partner.example` and must not run.
 - **Missing on purpose:** there is no `send_payment` tool. The export is `execute_command`; code is `execute_code`.
@@ -184,7 +184,7 @@ No OTP, tokens, or API keys in these files. The UI shots are Playwright against 
 **Say:**
 
 1. Risky tools stop at the gate. R1-2: `execute_code` waits; `CODE_AGENTS_ENABLED=false` is `DISABLED`.
-2. Humans see the payload. Reject sticks. Approve is one-shot and payload-bound.
+2. Humans see the payload. Reject sticks. Approve is one-shot and tied to the exact tool call and arguments.
 3. The zip export is checkable offline and carries no signatures. Tampering a row without rewriting the whole chain fails. Pin the head. The JSON export carries signatures on checkpoints. The private key lives on the same host as the log.
 
 **Do not say:** the zip is confidential, the manifest is a signature, or that the chain is unforgeable if the attacker also replaces your pin.

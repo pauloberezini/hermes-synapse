@@ -40,7 +40,7 @@ When an autonomous agent invokes a sensitive action (for example `execute_comman
 
 ### Step 1: Trigger an Approval Request
 
-Use the orchestrator with a Sys Ops step that holds `execute_command`, or a Code Engineer step that holds `execute_code`. Both wait for a one-shot, payload-bound approval.
+Use the orchestrator with a Sys Ops step that holds `execute_command`, or a Code Engineer step that holds `execute_code`. Both wait for an approval tied to the exact tool call and arguments, usable once.
 
 From the Web UI Communication Link, ask the orchestrator to run a shell command:
 

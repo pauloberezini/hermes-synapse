@@ -1,11 +1,11 @@
 ---
 title: Security model
-description: How Hermes Synapse binds approvals to a payload hash, consumes them once, hash-chains the decision log, redacts secrets, and gates execute_code.
+description: How Hermes Synapse ties approvals to the exact tool call and arguments, consumes them once, hash-chains the decision log, redacts secrets, and gates execute_code.
 ---
 
 # Security model
 
-Hermes Synapse is a **runtime governance layer** for AI agents: high-risk tool calls wait for a human, the approval is bound to a hash of the redacted payload, and every decision is appended to a chain you can verify without the app. It is not a claim that every code path is gated.
+Hermes Synapse is a **runtime governance layer** for AI agents: high-risk tool calls wait for a human, the approval is tied to the exact tool call and arguments and is usable once, and every decision is appended to a chain you can verify without the app. It is not a claim that every code path is gated.
 
 This page describes the mechanisms in the current tree. File references are the source of truth.
 
@@ -28,7 +28,7 @@ Plugins extend that set through `high_risk_tools()`. MCP tools use `mcp_tool_nee
 
 The match key is **session id + action + payload**. An approval granted in chat A cannot be spent in chat B. `agent_id` on the request is the session-scoped match key. The display name (for example Sys Ops) is shown in CLAIM and stored in unhashed `links.agent`.
 
-## Payload-bound, single-use approvals
+## Approvals tied to the exact tool call and arguments, usable once
 
 1. First high-risk call → `PENDING`, an `approval_evidence` row, a `REQUESTED` log event. The model sees `PENDING_APPROVAL` and a hint to call again with identical arguments after approval.
 2. The operator opens **Governance Approvals**. CLAIM shows the tool, agent name, session, pretty-printed args, and `bundle_hash`. SOURCE shows the planner step, or the user instruction plus `direct_route` on a direct chat.
@@ -145,7 +145,7 @@ Do not write "everything is gated." These items are open on `main`:
 
 | ID | Meaning |
 |---|---|
-| **R1-2** | Closed. `execute_code` is in `HIGH_RISK_TOOLS` and calls `gate_tool` before the sandbox POST. Approval is bound to `{"code": ...}` and consumed once. Auto-correction does not run on PENDING/REJECTED; a corrected script is a new payload. Nested orchestrators skip the code/analyst step when `python_sandbox` is not in the effective skill set. `CODE_AGENTS_ENABLED` (default false) is a fail-closed kill switch. |
+| **R1-2** | Closed. `execute_code` is in `HIGH_RISK_TOOLS` and calls `gate_tool` before the sandbox POST. The approval is tied to the exact tool call and arguments (`{"code": ...}`), and is usable once. Auto-correction does not run on PENDING/REJECTED; a corrected script is a new payload. Nested orchestrators skip the code/analyst step when `python_sandbox` is not in the effective skill set. `CODE_AGENTS_ENABLED` (default false) is a fail-closed kill switch. |
 | **R2-4** | Raw tool args remain in `approval_requests.payload` for matching. Evidence and HTTP responses are masked. |
 | **R2-2** | A `REJECTED` call stays rejected for that session with no cooldown. |
 | **R2-6** | OTP sessions persist in `auth_sessions` (hash + TTL + revoke). |
