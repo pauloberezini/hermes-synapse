@@ -302,15 +302,21 @@ def capture_ui(token: str) -> None:
         page.wait_for_timeout(500)
         page.locator("dialog").screenshot(path=str(pending))
 
-        page.get_by_placeholder("resolver note...").fill("Read-only print. OK once.")
-        page.get_by_role("button", name="Approve").click()
-        page.wait_for_timeout(400)
-        page.get_by_role("button", name="Show evidence #1").click()
-        page.get_by_placeholder("resolver note...").fill("External customer export. Rejected for this session.")
-        page.get_by_role("button", name="Reject").click()
-        page.wait_for_timeout(400)
+        from backend.governance import ApprovalQueue
+        from backend.identity import Principal
+
+        alice = Principal("alice", ("admin",), auth_method="otp")
+        if not ApprovalQueue.resolve(2, "APPROVED", "Read-only print. OK once.", principal=alice):
+            raise SystemExit("approve #2 as alice failed")
+        if not ApprovalQueue.resolve(1, "REJECTED", "External customer export. Rejected for this session.", principal=alice):
+            raise SystemExit("reject #1 as alice failed")
+
         page.get_by_role("button", name="All").click()
-        page.wait_for_timeout(500)
+        page.get_by_title("Refresh").click()
+        page.wait_for_selector("text=by alice", timeout=10000)
+        page.get_by_role("button", name="Show evidence #1").click()
+        page.wait_for_selector("text=Approver: alice", timeout=10000)
+        page.wait_for_timeout(400)
         page.locator("dialog").screenshot(path=str(resolved))
         browser.close()
 

@@ -114,7 +114,7 @@ make demo
 
 ![Governance Approvals showing a pending execute_code payload](./media/ui-pending-execute-code.png)
 
-![Governance Approvals All tab after reject and approve](./media/ui-approved-rejected.png)
+![Governance Approvals All tab after reject and approve, listing who approved](./media/ui-approved-rejected.png)
 
 ## 3:20–3:40 — R1-2 kill switch (`CODE_AGENTS_ENABLED=false`)
 
