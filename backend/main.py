@@ -546,11 +546,17 @@ def _safe_upload_basename(original: str | None) -> str:
 
 
 @app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(request: Request, file: UploadFile = File(...)):
     import errno
     import shutil
     import uuid
     from pathlib import Path
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "editor"):
+        raise HTTPException(status_code=403, detail="Upload requires editor or admin role")
 
     uploads_dir = (Path(__file__).resolve().parent / "data" / "uploads").resolve()
     uploads_dir.mkdir(parents=True, exist_ok=True)
