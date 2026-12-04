@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Approvals
+- Approvals are now strictly single-use.
+
 ### 🛡️ Targeted role checks on remaining write endpoints
 - Remaining state-changing HTTP routes call the existing role check before any write. Admin covers config, settings, mesh, marketplace, subagents/presets, and activity-log purge. Editor covers timers/reminders, tasks, RSS, budget, skill distill, market alerts, history writes, and PDF parse. Auth login/logout, the gateway hook token, and the Stripe webhook stay on their own auth.
 
