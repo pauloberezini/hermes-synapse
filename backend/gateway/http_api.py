@@ -11,7 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from backend.database import db_is_down, mark_db_down, ping_db
-from backend.db_guard import GATEWAY_DB_EXECUTOR, ExecutorFull, gateway_db_deadline_s
+from backend.db_guard import ExecutorFull, gateway_db_deadline_s, get_gateway_db_executor
 from backend.gateway.hook import claude_output, cursor_output, handle_event
 from backend.gateway.token import PATH, authorize_gateway_request, install_token_redact_filter
 
@@ -47,10 +47,11 @@ async def pre_tool(request: Request):
     loop = asyncio.get_running_loop()
     deadline = gateway_db_deadline_s()
     work = partial(handle_event, event, fmt=fmt)
+    executor = get_gateway_db_executor()
     try:
         if _wait_mode():
             ok = await asyncio.wait_for(
-                loop.run_in_executor(GATEWAY_DB_EXECUTOR, ping_db),
+                loop.run_in_executor(executor, ping_db),
                 timeout=deadline,
             )
             if not ok:
@@ -58,7 +59,7 @@ async def pre_tool(request: Request):
             # Approval wait is not DB I/O; keep it off the rejecting gateway pool.
             return await asyncio.to_thread(work)
         return await asyncio.wait_for(
-            loop.run_in_executor(GATEWAY_DB_EXECUTOR, work),
+            loop.run_in_executor(executor, work),
             timeout=deadline,
         )
     except asyncio.TimeoutError:
@@ -66,8 +67,8 @@ async def pre_tool(request: Request):
         logger.warning("pre-tool database deadline exceeded")
         return _deny(fmt, "hook: database unreachable (fail-closed)")
     except ExecutorFull:
-        logger.warning("pre-tool database executor full")
-        return _deny(fmt, "hook: database unreachable (fail-closed)")
+        logger.warning("pre-tool overloaded (queue cap)")
+        return _deny(fmt, "hook: backend overloaded (fail-closed)")
     except Exception as exc:
         logger.warning("pre-tool fail-closed (%s)", type(exc).__name__)
         return _deny(fmt, f"hook: backend unreachable (fail-closed): {type(exc).__name__}")

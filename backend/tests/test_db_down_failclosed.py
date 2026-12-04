@@ -254,6 +254,16 @@ def _blocking_connect(seconds: float):
     return _cm
 
 
+def _fast_handle(event, *, fmt=None):
+    """Healthy-path stand-in: isolate executor/queue from SQLite write contention."""
+    from backend.gateway.hook import claude_output, cursor_output
+
+    out = cursor_output if fmt == "cursor" else claude_output
+    if (event.get("tool_name") or "") == "Read":
+        return out("allow", "hermes gateway allow")
+    return out("deny", "Pending approval for Bash. Retry this tool.")
+
+
 def _start_uvicorn():
     port = _free_port()
     config = uvicorn.Config(
@@ -265,7 +275,7 @@ def _start_uvicorn():
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
-            httpx.get(f"http://127.0.0.1:{port}/api/status", timeout=4.0)
+            httpx.get(f"http://127.0.0.1:{port}/api/config", timeout=1.0)
             break
         except Exception:
             time.sleep(0.05)
@@ -432,3 +442,248 @@ def test_status_stays_fast_when_pool_dispose_blocks(monkeypatch):
     assert elapsed <= PRETOOL_BUDGET_S
     assert resp.status_code == 200
     assert resp.json()["db"] == "down"
+
+
+def _false_db_deny(body: dict) -> bool:
+    reason = _deny_reason(body).lower()
+    return "database unreachable" in reason or "executor full" in reason or "overloaded" in reason
+
+
+def _burst(port: int, n_read: int, n_bash: int, n_status: int, timeout: float = 8.0):
+    results: list[tuple[str, float, int, dict]] = []
+    total = n_read + n_bash + n_status
+    barrier = threading.Barrier(total)
+
+    def _pre(kind: str, payload: dict):
+        barrier.wait()
+        t0 = time.monotonic()
+        resp = httpx.post(
+            f"http://127.0.0.1:{port}{PATH}",
+            json=payload,
+            headers={"Authorization": f"Bearer {CANARY}"},
+            timeout=timeout,
+        )
+        results.append((kind, time.monotonic() - t0, resp.status_code, resp.json()))
+
+    def _status():
+        barrier.wait()
+        t0 = time.monotonic()
+        resp = httpx.get(f"http://127.0.0.1:{port}/api/status", timeout=timeout)
+        results.append(("status", time.monotonic() - t0, resp.status_code, resp.json()))
+
+    threads = []
+    for i in range(n_read):
+        payload = {
+            "session_id": f"burst_read_{i}",
+            "tool_name": "Read",
+            "tool_input": {"path": "a.py"},
+        }
+        threads.append(threading.Thread(target=_pre, args=("read", payload), daemon=True))
+    for i in range(n_bash):
+        payload = {
+            "session_id": f"burst_bash_{i}",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo burst"},
+        }
+        threads.append(threading.Thread(target=_pre, args=("bash", payload), daemon=True))
+    for _ in range(n_status):
+        threads.append(threading.Thread(target=_status, daemon=True))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=timeout + 2)
+    return results
+
+
+def test_queue_overflow_is_overload_not_db_down():
+    """Queue cap deny must not block the caller or look like a DB outage."""
+    from backend.db_guard import BoundedQueueExecutor, ExecutorFull
+
+    pool = BoundedQueueExecutor(max_workers=1, max_queue=1, thread_name_prefix="t")
+    started = threading.Event()
+    release = threading.Event()
+
+    def _hang():
+        started.set()
+        release.wait(timeout=5)
+
+    first = pool.submit(_hang)
+    assert started.wait(timeout=1)
+    second = pool.submit(lambda: "queued")
+    with pytest.raises(ExecutorFull):
+        pool.submit(lambda: "rejected")
+    release.set()
+    assert first.result(timeout=2) is None
+    assert second.result(timeout=2) == "queued"
+
+
+def test_overload_deny_does_not_trip_breaker(monkeypatch):
+    """Queue-cap deny is overload protection, not a DB outage."""
+    from backend import database
+    from backend.db_guard import BoundedQueueExecutor
+
+    tiny = BoundedQueueExecutor(max_workers=1, max_queue=1, thread_name_prefix="tiny")
+    started = threading.Event()
+    release = threading.Event()
+
+    def _hang(event, *, fmt=None):
+        started.set()
+        release.wait(timeout=8)
+        return _fast_handle(event, fmt=fmt)
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setattr("backend.gateway.http_api.get_gateway_db_executor", lambda: tiny)
+    monkeypatch.setattr("backend.gateway.http_api.handle_event", _hang)
+    monkeypatch.setattr("backend.gateway.http_api.db_is_down", lambda: False)
+
+    server, port = _start_uvicorn()
+    try:
+        results: list[dict] = []
+
+        def _post():
+            resp = httpx.post(
+                f"http://127.0.0.1:{port}{PATH}",
+                json={
+                    "session_id": "overload",
+                    "tool_name": "Read",
+                    "tool_input": {"path": "a.py"},
+                },
+                headers={"Authorization": f"Bearer {CANARY}"},
+                timeout=8,
+            )
+            results.append(resp.json())
+
+        threads = [threading.Thread(target=_post, daemon=True) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and not any(
+            "overloaded" in _deny_reason(body).lower() for body in results
+        ):
+            time.sleep(0.02)
+        assert any("overloaded" in _deny_reason(body).lower() for body in results)
+        assert database.db_is_down() is False
+    finally:
+        release.set()
+        server.should_exit = True
+
+
+def test_healthy_50_pre_tool_and_20_status_no_false_db_deny(monkeypatch):
+    """BUG-2a: healthy DB must not deny as unreachable under a 50/20 burst."""
+    from backend import database
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setattr("backend.gateway.http_api.handle_event", _fast_handle)
+    monkeypatch.setattr("backend.gateway.http_api.db_is_down", lambda: False)
+    monkeypatch.setattr(database, "ping_db", lambda: True)
+    monkeypatch.setattr(database, "db_is_down", lambda: False)
+
+    server, port = _start_uvicorn()
+    try:
+        results = _burst(port, n_read=25, n_bash=25, n_status=20)
+        assert len(results) == 70, f"missing results: {len(results)}"
+        false_denies = 0
+        for kind, elapsed, code, body in results:
+            assert elapsed <= PRETOOL_BUDGET_S, f"{kind} took {elapsed:.2f}s"
+            assert code == 200
+            if kind == "status":
+                assert body["db"] == "up", body
+                assert body["status"] == "online"
+            else:
+                if _false_db_deny(body):
+                    false_denies += 1
+                if kind == "read":
+                    assert _decision(body) == "allow", _deny_reason(body)
+        assert false_denies == 0, f"{false_denies}/50 false database-unreachable denies"
+    finally:
+        server.should_exit = True
+
+
+def test_parallel_status_single_flight_one_ping(monkeypatch):
+    """BUG-2a: 20 parallel /api/status share one ping and must not report false down."""
+    from backend import database
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    calls = {"n": 0}
+
+    def _counted_ping():
+        calls["n"] += 1
+        time.sleep(0.2)
+        return True
+
+    monkeypatch.setattr(database, "ping_db", _counted_ping)
+    monkeypatch.setattr(database, "db_is_down", lambda: False)
+
+    server, port = _start_uvicorn()
+    try:
+        calls["n"] = 0
+        results = _burst(port, n_read=0, n_bash=0, n_status=20)
+        assert len(results) == 20
+        downs = 0
+        for kind, elapsed, code, body in results:
+            assert elapsed <= PRETOOL_BUDGET_S
+            assert code == 200
+            if body["db"] != "up":
+                downs += 1
+        assert downs == 0, f"{downs}/20 false db:down"
+        assert calls["n"] == 1, f"expected single-flight ping, got {calls['n']}"
+    finally:
+        server.should_exit = True
+
+
+def test_pause_unpause_then_healthy_burst_no_false_deny(monkeypatch):
+    """BUG-2a: hung pause workers must not leave a permanent healthy-path deny rate."""
+    from backend import database
+
+    blocked = {"on": True}
+    original_connect = database.SQLiteBackend.connect
+    original_get_conn = database._get_conn
+
+    def _connect(self):
+        if blocked["on"]:
+            time.sleep(PAUSE_S)
+            raise sqlite3.OperationalError("paused")
+        return original_connect(self)
+
+    def _get_conn():
+        if blocked["on"]:
+            raise sqlite3.OperationalError("paused")
+        return original_get_conn()
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", DEADLINE_ENV)
+    monkeypatch.setenv("HERMES_DB_DOWN_COOLDOWN_S", COOLDOWN_ENV)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _connect)
+    monkeypatch.setattr(database, "_get_conn", _get_conn)
+
+    server, port = _start_uvicorn()
+    try:
+        paused = _burst(port, n_read=2, n_bash=2, n_status=0, timeout=8.0)
+        assert paused
+        assert all(_decision(body) == "deny" for _, _, _, body in paused)
+
+        blocked["on"] = False
+        time.sleep(PAUSE_S + 1.2)
+        monkeypatch.setattr("backend.gateway.http_api.handle_event", _fast_handle)
+        monkeypatch.setattr("backend.gateway.http_api.db_is_down", lambda: False)
+        from backend.database import reset_db_guard_for_tests
+        reset_db_guard_for_tests()
+
+        results = _burst(port, n_read=25, n_bash=25, n_status=20)
+        assert len(results) == 70
+        false_denies = 0
+        for kind, elapsed, code, body in results:
+            assert elapsed <= PRETOOL_BUDGET_S, f"{kind} took {elapsed:.2f}s"
+            assert code == 200
+            if kind == "status":
+                assert body["db"] == "up", body
+            elif kind == "read":
+                assert _decision(body) == "allow", _deny_reason(body)
+            if kind != "status" and _false_db_deny(body):
+                false_denies += 1
+        assert false_denies == 0, f"{false_denies}/50 false denies after unpause"
+    finally:
+        server.should_exit = True

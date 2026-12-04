@@ -146,12 +146,21 @@ def _postgres_connect_args() -> dict:
     }
 
 
+POSTGRES_POOL_SIZE = 5
+POSTGRES_MAX_OVERFLOW = 10
+
+
+def postgres_pool_cap() -> int:
+    """SQLAlchemy QueuePool hard cap: pool_size + max_overflow."""
+    return POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW
+
+
 def _postgres_engine_kwargs() -> dict:
     pool_timeout = _env_positive_int("HERMES_DB_POOL_TIMEOUT_S", 3)
     return {
         "pool_pre_ping": True,
-        "pool_size": 5,
-        "max_overflow": 10,
+        "pool_size": POSTGRES_POOL_SIZE,
+        "max_overflow": POSTGRES_MAX_OVERFLOW,
         "pool_timeout": pool_timeout,
         "pool_recycle": 1800,
         "connect_args": _postgres_connect_args(),
@@ -333,6 +342,11 @@ def mark_db_down() -> None:
     _guard_generation += 1
     _down_until = time.monotonic() + db_cooldown_s()
     invalidate_db_pool()
+    try:
+        from backend.db_guard import abandon_hung_db_workers
+        abandon_hung_db_workers()
+    except Exception:
+        pass
 
 
 def db_is_down() -> bool:
@@ -362,6 +376,11 @@ def reset_db_guard_for_tests() -> None:
     global _down_until, _guard_generation
     _guard_generation += 1
     _down_until = 0.0
+    try:
+        from backend.db_guard import reset_executors_for_tests
+        reset_executors_for_tests()
+    except Exception:
+        pass
 
 
 def _set_backend_for_tests(backend: Optional[DatabaseBackend]) -> None:

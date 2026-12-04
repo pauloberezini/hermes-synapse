@@ -426,24 +426,14 @@ class SettingsUpdate(BaseModel):
 
 @app.get("/api/status")
 async def get_status():
-    import asyncio
-    from backend.database import db_is_down, mark_db_down, ping_db
-    from backend.db_guard import ExecutorFull, STATUS_DB_EXECUTOR, status_ping_deadline_s
+    from backend.database import db_is_down
+    from backend.db_guard import cached_status_ping
 
     if db_is_down():
         db_up = False
     else:
         try:
-            db_up = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(STATUS_DB_EXECUTOR, ping_db),
-                timeout=status_ping_deadline_s(),
-            )
-        except asyncio.TimeoutError:
-            mark_db_down()
-            logger.warning("database ping timed out")
-            db_up = False
-        except ExecutorFull:
-            db_up = False
+            db_up = await cached_status_ping()
         except Exception as exc:
             logger.warning("database ping failed (%s)", type(exc).__name__)
             db_up = False
