@@ -507,22 +507,34 @@ async def search_documents(q: str = ""):
 
 
 @app.post("/api/documents")
-async def create_document(doc: DocumentCreate):
+async def create_document(request: Request, doc: DocumentCreate):
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "editor"):
+        raise HTTPException(status_code=403, detail="Document writes require editor or admin role")
+
     from backend import rag
     import uuid
     doc_id = str(uuid.uuid4())
     success = rag.index_document(doc_id, doc.title, doc.content)
     if not success:
-        from fastapi import HTTPException
         raise HTTPException(status_code=500, detail="Failed to index document in vector store.")
     return {"status": "success", "doc_id": doc_id, "title": doc.title}
 
 @app.delete("/api/documents/{doc_id}")
-async def delete_document(doc_id: str):
+async def delete_document(request: Request, doc_id: str):
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "editor"):
+        raise HTTPException(status_code=403, detail="Document writes require editor or admin role")
+
     from backend import rag
     success = rag.delete_document(doc_id)
     if not success:
-        from fastapi import HTTPException
         raise HTTPException(status_code=500, detail="Failed to delete document from vector store.")
     return {"status": "success", "doc_id": doc_id}
 
@@ -1100,8 +1112,15 @@ async def resolve_approval_api(
     payload: ApprovalResolveRequest,
     request: Request,
 ):
+    from backend.auth import check_rbac_permission
     from backend.governance import ApprovalQueue
     from backend.identity import current_principal
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "admin"):
+        raise HTTPException(status_code=403, detail="Resolving approvals requires admin role")
+
     principal = current_principal(request)
     current_status = ApprovalQueue.get_status(request_id)
     if current_status is None:
@@ -1541,7 +1560,7 @@ class RuntimeEnvPayload(BaseModel):
 
 
 @app.post("/api/settings/env")
-async def set_runtime_env_api(payload: RuntimeEnvPayload):
+async def set_runtime_env_api(request: Request, payload: RuntimeEnvPayload):
     """Inject an environment variable into the running process at runtime.
 
     This endpoint lets the frontend settings panel set a missing API key
@@ -1555,16 +1574,21 @@ async def set_runtime_env_api(payload: RuntimeEnvPayload):
     Security: This endpoint is protected by the global auth middleware.
     Only authenticated admin users can set env vars.
     """
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "admin"):
+        raise HTTPException(status_code=403, detail="Setting environment variables requires admin role")
+
     import os
     key = payload.key.strip()
     value = payload.value.strip()
     if not key:
-        from fastapi import HTTPException
         raise HTTPException(status_code=400, detail="Environment variable key must not be empty.")
     # Reject obviously dangerous key names (e.g. PATH, LD_PRELOAD)
     _BLOCKED_KEYS = {"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "PYTHONPATH"}
     if key in _BLOCKED_KEYS:
-        from fastapi import HTTPException
         raise HTTPException(status_code=400, detail=f"Setting '{key}' is not allowed via this endpoint.")
     os.environ[key] = value
     logger.info("Runtime env var set via API: %s (value hidden)", key)
@@ -1759,8 +1783,15 @@ async def get_mcp_servers():
     return result
 
 @app.post("/api/mcp/servers")
-async def add_mcp_server(server: MCPServerConfig):
+async def add_mcp_server(request: Request, server: MCPServerConfig):
     """Adds or updates an MCP server config and reconnects."""
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "admin"):
+        raise HTTPException(status_code=403, detail="MCP server management requires admin role")
+
     import json, os
     from backend.mcp_client import mcp_clients, note_mcp_tool, MCPServerClient
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "mcp_config.json")
@@ -1796,8 +1827,15 @@ async def add_mcp_server(server: MCPServerConfig):
         return {"status": "config_saved", "warning": str(e)}
 
 @app.delete("/api/mcp/servers/{name}")
-async def delete_mcp_server(name: str):
+async def delete_mcp_server(request: Request, name: str):
     """Removes an MCP server from config and disconnects it."""
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "admin"):
+        raise HTTPException(status_code=403, detail="MCP server management requires admin role")
+
     import json, os
     from backend.mcp_client import mcp_clients, forget_mcp_server_tools
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "mcp_config.json")
@@ -2137,8 +2175,15 @@ async def obsidian_list_notes(folder: str = ""):
     }
 
 @app.post("/api/obsidian/sync")
-async def obsidian_sync():
+async def obsidian_sync(request: Request):
     """Trigger full Obsidian vault → Qdrant RAG sync."""
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "editor"):
+        raise HTTPException(status_code=403, detail="Obsidian writes require editor or admin role")
+
     from backend.obsidian import sync_vault_to_rag
     result = await sync_vault_to_rag()
     return result
@@ -2152,8 +2197,15 @@ async def obsidian_search(q: str = ""):
     return search_memory(q, limit=8, threshold=0.35, source_filter="obsidian")
 
 @app.post("/api/obsidian/notes")
-async def obsidian_create_note(note: ObsidianNoteCreate):
+async def obsidian_create_note(request: Request, note: ObsidianNoteCreate):
     """Create a new note in the Obsidian vault."""
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "editor"):
+        raise HTTPException(status_code=403, detail="Obsidian writes require editor or admin role")
+
     from backend.tools import create_obsidian_note
     result_str = create_obsidian_note(
         title=note.title,
@@ -2174,15 +2226,21 @@ async def obsidian_read_note(path: str):
     return {"path": path, "content": content}
 
 @app.delete("/api/obsidian/note")
-async def obsidian_delete_note(path: str):
+async def obsidian_delete_note(request: Request, path: str):
     """Delete a note in the Obsidian vault by path and remove from Qdrant RAG."""
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "editor"):
+        raise HTTPException(status_code=403, detail="Obsidian writes require editor or admin role")
+
     from backend.obsidian import delete_note
     from backend.rag import delete_document
     import hashlib
     
     ok = await delete_note(path)
     if not ok:
-        from fastapi import HTTPException
         raise HTTPException(status_code=400, detail=f"Failed to delete note: {path}")
         
     # Also delete from Qdrant RAG
