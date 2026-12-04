@@ -273,4 +273,99 @@ describe('App Component', () => {
       expect(screen.queryByTestId('approvals-count')).not.toBeInTheDocument();
     });
   });
+
+  function verifyCodeCalls(fetchMock: ReturnType<typeof vi.fn>) {
+    return fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/auth/verify-code'));
+  }
+
+  function stubOtpFetch(status = 401) {
+    return vi.fn().mockImplementation((url: string) => {
+      if (String(url).includes('/api/auth/request-code')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ status: 'success' }),
+        });
+      }
+      if (String(url).includes('/api/auth/verify-code')) {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve({
+              ok: false,
+              status,
+              json: () => Promise.resolve({
+                detail: status === 429 ? 'Too many attempts' : 'Invalid or expired access code',
+              }),
+            });
+          }, 20);
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+    });
+  }
+
+  async function requestOtpAndFill(code: string) {
+    fireEvent.click(screen.getByRole('button', { name: /request code in telegram/i }));
+    const input = await screen.findByPlaceholderText('0 0 0 0 0 0');
+    fireEvent.change(input, { target: { value: code } });
+    return input;
+  }
+
+  it('does not re-verify a failed OTP while the six-digit code is unchanged', async () => {
+    const fetchMock = stubOtpFetch(401);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount } = render(<App />);
+    await requestOtpAndFill('000000');
+
+    expect(await screen.findByText(/Invalid or expired access code/i)).toBeInTheDocument();
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+    });
+
+    expect(verifyCodeCalls(fetchMock)).toHaveLength(1);
+    expect(screen.getByText(/Invalid or expired access code/i)).toBeInTheDocument();
+    expect(screen.queryByText(/DECRYPTING OTP CODE/i)).not.toBeInTheDocument();
+    unmount();
+  });
+
+  it('re-verifies once after the user edits a failed OTP back to six digits', async () => {
+    const fetchMock = stubOtpFetch(401);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount } = render(<App />);
+    const input = await requestOtpAndFill('000000');
+    await screen.findByText(/Invalid or expired access code/i);
+
+    fireEvent.change(input, { target: { value: '00000' } });
+    fireEvent.change(input, { target: { value: '000001' } });
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+    });
+
+    const calls = verifyCodeCalls(fetchMock);
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(String(calls[1][1]?.body)).code).toBe('000001');
+    unmount();
+  });
+
+  it('retries a failed OTP when the form is submitted without changing the code', async () => {
+    const fetchMock = stubOtpFetch(401);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount } = render(<App />);
+    const input = await requestOtpAndFill('000000');
+    await screen.findByText(/Invalid or expired access code/i);
+
+    fireEvent.submit(input.closest('form')!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+    });
+
+    expect(verifyCodeCalls(fetchMock)).toHaveLength(2);
+    expect(screen.getByText(/Invalid or expired access code/i)).toBeInTheDocument();
+    unmount();
+  });
 });

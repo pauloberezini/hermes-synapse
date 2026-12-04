@@ -16,14 +16,14 @@ These four solve neighbouring problems, and I would not pick Hermes for all of t
 | Tamper-evident log | Hash chain with database triggers against UPDATE and DELETE, plus export and an offline verifier | A hash-chained audit logger is documented (TypeScript package), and approval entries are hash-linked. The ADR notes that some audit fields in spec v1.0 are not covered by the entry hash | Not part of it; state lives in your checkpointer | No |
 | Rules about who or what needs approval | A fixed list of high-risk tools plus MCP tool annotations. No policy language | YAML, Rego and Cedar policies with named approvers | A per-tool setting in code | In your script |
 | Works with agents you already run | Only agents running in Hermes, including their calls to external MCP tools. No gateway in front of Claude Code, Cursor or other MCP clients | Yes: wraps tools from LangChain, CrewAI, OpenAI Agents SDK, AutoGen and others | Only LangGraph | Yes |
-| Roles, SSO, multi-tenant | Role checks exist in code but are not wired to routes yet | Identity and trust features in the toolkit (I have not tested them) | Up to you | No |
+| Roles, SSO, multi-tenant | Roles admin > editor > operator > viewer on write HTTP routes, approval resolve and WebSocket chat. No SSO or multi-tenant | Identity and trust features in the toolkit (I have not tested them) | Up to you | No |
 | Support and track record | One maintainer, 29 GitHub stars on 28 Nov 2026, no public customer references | Microsoft project, 6,619 stars on 28 Nov 2026 (I did not check for a paid support option) | Part of the LangChain project | None |
 
 ## When Hermes is the wrong choice
 
 - You already run agents on LangGraph, CrewAI or the OpenAI Agents SDK and cannot move them. Use AGT, or LangGraph interrupts if you are on LangGraph.
 - You need one policy language across many frameworks. AGT does that and Hermes does not.
-- You need enforced roles, such as a separate approver group, this quarter. Role checks exist in the code and are not wired to routes yet.
+- You need SSO or roles from an external identity provider this quarter. Hermes checks admin, editor, operator and viewer on write HTTP routes, approvals and WebSocket chat, but it does not load those roles from an IdP.
 - You want generated Python to run without a human. Code Engineer and Data Analyst are off by default; set `CODE_AGENTS_ENABLED=true` to enable them, and they still wait at the same gate.
 - You need a signed, non-repudiable log or a vendor with a support contract. Hermes has neither.
 - You already run AGT and only need approvals. Its coordinator already covers exact-action approvals that expire. Hermes would add a screen. It would also add one more system to run.

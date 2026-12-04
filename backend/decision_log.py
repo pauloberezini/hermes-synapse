@@ -409,7 +409,11 @@ def export_signed_bundle(
     Always signs the current chain head before packing. The offline checker is
     ``python -m hermes_audit_verify``.
     """
-    from backend.audit_signing import ensure_install_key
+    from backend.audit_signing import SigningUnavailable, load_install_key
+
+    key = load_install_key()
+    if key is None:
+        raise SigningUnavailable("audit signing key missing.")
 
     since = since or None
     until = until or None
@@ -418,7 +422,6 @@ def export_signed_bundle(
         checkpoint_head(tenant_id, int(rows[-1]["seq"]), str(rows[-1]["entry_hash"]), force=True)
     first_seq = int(rows[0]["seq"]) if rows else 0
     last_seq = int(rows[-1]["seq"]) if rows else 0
-    key = ensure_install_key()
     bundle = {
         "version": 1,
         "installation_id": key.installation_id,
