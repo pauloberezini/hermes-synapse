@@ -7,8 +7,10 @@ This sample pack does not include signed checkpoints; the zip log carries no sig
 inside the same zip is a demonstration.
 
 Every payload, every name and every file in this pack is synthetic
-(`partner.example`, `customers.csv`, `demo-operator`). Nothing came from
-a real install or client.
+(`/var/lib/crm/customers.csv`, `exports.partner.example`, `demo-operator`,
+`demo-approve`, `demo-reject`). Nothing came from a real install or client.
+The Approvals UI shows the reviewer as **by alice** / **Approver: alice**
+(synthetic demo principal, not a real person).
 
 Built from `make demo` (scripted agent, mocked shell and sandbox).
 Times in the lists are UTC (`occurred_at`). The role on each row is
@@ -19,7 +21,7 @@ recorded and not enforced.
 - The approve endpoint checks no role. Any logged-in session can approve, and the log records the subject, the roles and the login method. RBAC is not wired.
 - The zip log is tamper-evident with a pinned head hash. This sample pack does not include signed checkpoints; the zip log carries no signatures.
 - No SOC 2 and no named customers.
-- Approvals cover agents running in Hermes, with no gateway in front of other clients.
+- Approvals cover agents running in Hermes. This branch also has a PreToolUse hook for Claude Code / Cursor builtins; see `docs/gateway/`.
 - Code agents are off by default.
 - This sample comes from a scripted agent with a mocked shell and sandbox.
 
@@ -39,7 +41,16 @@ Full list: `limits/known-limits.md`.
 | `config/config-snapshot.json` | `HIGH_RISK_TOOLS` from `_high_risk_names()`, MCP rule, `pilot_default` false, commit |
 | `SUMMARY.md` | One-page compliance summary |
 | `MANIFEST.json` | SHA-256 and size of every file in this pack |
-| `limits/known-limits.md` | Eleven known limits |
+| `limits/known-limits.md` | Known limits, including open DoD items |
+| `runbook/pilot-runbook-excerpt.md` | Three verbatim sections of `docs/pilot-runbook.md` |
+| `screenshots/01-pending-approval.png` | Pending `execute_code` for synthetic session `demo-approve` |
+| `screenshots/02-approved-and-rejected.png` | All tab after approve/reject; UI shows **by alice** / **Approver: alice** |
+| `screenshots/03-kill-switch-disabled.png` | `CODE_AGENTS_ENABLED=false` kill switch |
+| `screenshots/04-verify-ok-and-tamper-fail.png` | Offline verify ok, then tamper FAIL |
+
+## Screenshots (synthetic)
+
+All names, paths and hosts in these frames are synthetic: `/var/lib/crm/customers.csv`, `exports.partner.example`, `demo-operator` / `demo-approve` / `demo-reject`. Alice (`by alice`, `Approver: alice`) is the synthetic reviewer in the demo UI. Nothing came from a real install.
 
 The inner `VERIFY.md` still points at the repository copy of the checker, for comparison.
 

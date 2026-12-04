@@ -1,23 +1,23 @@
 {
   "package": "hermes-evidence-sample",
-  "build_time_utc": "2026-11-28T21:49:22.864047+00:00",
-  "main_commit": "5a125c6cece5f08861a45890645b9f6cb8d8ff98",
-  "demo_commit": "5a125c6cece5f08861a45890645b9f6cb8d8ff98",
+  "build_time_utc": "2026-12-04T11:17:57.597691+00:00",
+  "main_commit": "26f5ad41ee8ec08332174fc63063e52dc39255ff",
+  "demo_commit": "a35d18a3aa02096d1d65f989681cfad9570a91ef",
   "generator": "scripts/demo_evidence.py",
   "data_source": "scripted demo, mocked shell and sandbox",
   "python": "3.12.3",
   "files": {
     "README.md": {
-      "sha256": "e6a72871aeb786ac5e045fb3545575d9469dbcf1dbb6dde8c084838105fb839d",
-      "size": 2900
+      "sha256": "6afdce409421b8f314dccf96cf408de9465bc8db74ce77257c6ba5c00990ebd2",
+      "size": 3948
     },
     "SUMMARY.md": {
-      "sha256": "cadbbaf70a38ffe91ce2847d2cdbfba9671d5eae3ab9db3ac257d06940c65333",
-      "size": 3495
+      "sha256": "80d1b767239b0b52936d0df3eb6592325a03b8594696d15c4a1b030fd22ff244",
+      "size": 3694
     },
     "SUMMARY.pdf": {
-      "sha256": "93825d243ee8f1a35fdc9f9e6eb9b52036bea668b28284ed2b1d386f3932781e",
-      "size": 18229
+      "sha256": "bff06ff23c11dccdc3b3d208cac73f456af125fae1866b4e5b6b118ee6e6c843",
+      "size": 18987
     },
     "approvals/calls.csv": {
       "sha256": "bfedbf775297548f792b1322cabea555ca6045b5b7012c0df906b789ecd4b1d2",
@@ -32,7 +32,7 @@
       "size": 1640
     },
     "config/config-snapshot.json": {
-      "sha256": "142dd23661ed4eac8f1bdf5b026ed96bf2cf15647131edf295e37003c128d031",
+      "sha256": "1e787eb93aae84b5f5c0ebd349a65412bb8a3049ec78c9e57daca55b9fb47410",
       "size": 1304
     },
     "decision-log.tampered.zip": {
@@ -44,8 +44,8 @@
       "size": 2889
     },
     "limits/known-limits.md": {
-      "sha256": "de608470eb85b619d73656f2588383869b426556b19b2013e0559c860056b46b",
-      "size": 1354
+      "sha256": "ec84fdc7dd887a4732dbe4d60dec3ba3830c19c145ce45ca1f3ee0249abbbed9",
+      "size": 1701
     },
     "negative-control-expected-output.txt": {
       "sha256": "07d02c281ff9c42ee6afaa9b2629dfb10284617ad6639b2da1eb91bf729ced21",
@@ -54,6 +54,26 @@
     "pinned-head-hash.txt": {
       "sha256": "0f199f3e58b7720ad50e032a2d6573e10a93d12e6c118958a051fe54d08895d7",
       "size": 65
+    },
+    "runbook/pilot-runbook-excerpt.md": {
+      "sha256": "41e40d76a0ee86b2ad56e24df3eb902f5c033081eaf5cf85dd0b8c9ed7c32cf9",
+      "size": 4234
+    },
+    "screenshots/01-pending-approval.png": {
+      "sha256": "0e16e86c9134aea614b479e091baf4b0d9bc42377e31813bd4959e93cdf6f2d5",
+      "size": 91480
+    },
+    "screenshots/02-approved-and-rejected.png": {
+      "sha256": "dd23f08c8cad94545ce026772478c3eb3f6ab5e5de42406e42fcb1fbaa2adc20",
+      "size": 95536
+    },
+    "screenshots/03-kill-switch-disabled.png": {
+      "sha256": "34f79eabb602f1469b1646a22b73e73ad8aa4fdf734610e407f03ec31b002d8b",
+      "size": 16301
+    },
+    "screenshots/04-verify-ok-and-tamper-fail.png": {
+      "sha256": "697c70cabb636dcc3734a4e69a1439b775c70fa2aecd5dab58e5dcaab2931e12",
+      "size": 29354
     },
     "verifier/verify_decision_log.py": {
       "sha256": "0602813a0628264e274153442f065d6203c7213611dc8857b84538dcb9e9255b",

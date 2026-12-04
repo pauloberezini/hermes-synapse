@@ -37,6 +37,6 @@ Code agents off by default (`pilot_default` false). The demo pins them on for th
 
 - The approve endpoint checks no role. Any logged-in session can approve. The log records the subject and the roles, plus the login method. RBAC is not wired.
 - The zip log is tamper-evident with a pinned head hash. This sample pack does not include signed checkpoints; the zip log carries no signatures.
-- No SOC 2 and no named customers. Approvals cover agents in Hermes. There is no gateway in front of other clients.
+- No SOC 2 and no named customers. Approvals cover agents running in Hermes. This branch also has a PreToolUse hook for Claude Code / Cursor builtins; see `docs/gateway/`. Live check with Claude Code on 7d78419, 2026-12-04, SQLite backend. Open DoD: Postgres + docker-compose run, and HERMES_GATEWAY_BIND on macOS.
 - Code agents are off by default.
 - This sample comes from a scripted agent with a mocked shell and sandbox.
