@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🔐 Sign-in
+- Fixed: an incorrect sign-in code no longer triggers repeated verification attempts.
+
 ### 🛡️ Approvals
 - Approvals are now strictly single-use.
 
