@@ -6,6 +6,7 @@ exchange capabilities, and delegate sub-workflows over an open peer-to-peer JSON
 Uses PostgreSQL database for stateless distributed node discovery across Kubernetes/Swarm.
 """
 
+import asyncio
 import time
 import json
 import logging
@@ -299,4 +300,26 @@ def get_mesh_router() -> AgentMeshRouter:
     if _global_mesh_router is None:
         _global_mesh_router = AgentMeshRouter()
     return _global_mesh_router
+
+
+HEARTBEAT_TIMEOUT_S = 3.0
+
+
+async def heartbeat_register(
+    router: AgentMeshRouter,
+    peer: MeshPeerManifest,
+    timeout_s: float = HEARTBEAT_TIMEOUT_S,
+) -> None:
+    """Register a mesh peer off the event loop with a hard timeout."""
+    try:
+        from backend.database import db_is_down
+        if db_is_down():
+            return
+        await asyncio.wait_for(asyncio.to_thread(router.register_peer, peer), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        logger.warning("mesh heartbeat timed out")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.error("mesh heartbeat failed (%s)", type(exc).__name__)
 

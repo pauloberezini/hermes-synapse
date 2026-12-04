@@ -20,6 +20,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     container_name: jarvis-backend
+    init: true
     restart: unless-stopped
     <<: *lockdown
     read_only: true
