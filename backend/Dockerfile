@@ -15,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ponytail: quote specs — /bin/sh redirects on unquoted >=
 # SQLAlchemy 2.1's default postgres driver is psycopg v3, not psycopg2.
-RUN pip install --no-cache-dir \
+COPY backend/constraints.txt /tmp/constraints.txt
+RUN pip install --no-cache-dir -c /tmp/constraints.txt \
     "fastapi>=0.100.0" \
     "uvicorn>=0.22.0" \
     "python-telegram-bot>=20.3" \
