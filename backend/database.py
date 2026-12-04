@@ -4,6 +4,7 @@ import sqlite3
 import logging
 import json
 import threading
+import time
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from abc import ABC, abstractmethod
@@ -298,8 +299,51 @@ def _get_backend() -> DatabaseBackend:
     return _backend
 
 
+_down_until = 0.0
+_guard_generation = 0
+
+
+def db_cooldown_s() -> float:
+    return float(_env_positive_int("HERMES_DB_DOWN_COOLDOWN_S", 3, minimum=1))
+
+
+def invalidate_db_pool() -> None:
+    """Drop pooled sockets without blocking the caller (paused TCP close can hang)."""
+    engine = getattr(_backend, "_engine", None)
+    if engine is None:
+        return
+
+    def _dispose():
+        try:
+            engine.dispose(close=False)
+        except TypeError:
+            try:
+                engine.dispose()
+            except Exception as exc:
+                logger.warning("database pool dispose failed (%s)", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("database pool dispose failed (%s)", type(exc).__name__)
+
+    threading.Thread(target=_dispose, daemon=True, name="hermes-db-dispose").start()
+
+
+def mark_db_down() -> None:
+    """Fail-closed: skip the DB for a short cooldown and drop pooled sockets."""
+    global _down_until, _guard_generation
+    _guard_generation += 1
+    _down_until = time.monotonic() + db_cooldown_s()
+    invalidate_db_pool()
+
+
+def db_is_down() -> bool:
+    return time.monotonic() < _down_until
+
+
 def ping_db() -> bool:
     """Cheap liveness probe. Never raises; False on any connect/query error."""
+    if db_is_down():
+        return False
+    gen = _guard_generation
     try:
         backend = _get_backend()
         with backend.connect() as conn:
@@ -309,7 +353,15 @@ def ping_db() -> bool:
         return True
     except Exception as exc:
         logger.warning("database ping failed (%s)", type(exc).__name__)
+        if gen == _guard_generation:
+            mark_db_down()
         return False
+
+
+def reset_db_guard_for_tests() -> None:
+    global _down_until, _guard_generation
+    _guard_generation += 1
+    _down_until = 0.0
 
 
 def _set_backend_for_tests(backend: Optional[DatabaseBackend]) -> None:

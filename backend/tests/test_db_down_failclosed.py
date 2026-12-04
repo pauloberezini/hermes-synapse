@@ -27,6 +27,10 @@ BASH = {
 PRETOOL_BUDGET_S = 4.0
 STATUS_BUDGET_S = 1.5
 SLOW_S = 2.0
+PAUSE_S = 6.0
+DEADLINE_ENV = "1.2"
+DEADLINE_BUDGET_S = 1.7
+COOLDOWN_ENV = "1"
 
 
 def _client(token: str | None = CANARY) -> TestClient:
@@ -74,6 +78,11 @@ def _free_port() -> int:
 
 
 def test_postgres_engine_uses_short_timeouts(monkeypatch):
+    import importlib.util
+
+    pytest.importorskip("sqlalchemy")
+    if importlib.util.find_spec("psycopg2") is None and importlib.util.find_spec("psycopg") is None:
+        pytest.skip("psycopg2/psycopg not installed")
     from backend import database
 
     monkeypatch.setenv("HERMES_DB_CONNECT_TIMEOUT_S", "2")
@@ -233,3 +242,193 @@ def test_unroutable_postgres_connect_fails_fast(monkeypatch):
     kind, elapsed = result[0]
     assert kind != "ok"
     assert elapsed < 6
+
+
+def _blocking_connect(seconds: float):
+    @contextmanager
+    def _cm(*_a, **_k):
+        time.sleep(seconds)
+        raise sqlite3.OperationalError("paused")
+        yield  # pragma: no cover
+
+    return _cm
+
+
+def _start_uvicorn():
+    port = _free_port()
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", lifespan="off"
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            httpx.get(f"http://127.0.0.1:{port}/api/status", timeout=4.0)
+            break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        pytest.fail("uvicorn did not start")
+    return server, port
+
+
+def test_paused_pool_connection_pre_tool_denies_within_deadline(monkeypatch):
+    """R1: frozen TCP (docker pause) must not wait on the driver; handler deadline denies."""
+    from backend import database
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", DEADLINE_ENV)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _blocking_connect(PAUSE_S))
+    monkeypatch.setattr(database, "_get_conn", lambda *_a, **_k: (_ for _ in ()).throw(
+        sqlite3.OperationalError("paused")
+    ))
+
+    t0 = time.monotonic()
+    resp = _client().post(PATH, json=BASH)
+    elapsed = time.monotonic() - t0
+    assert elapsed <= DEADLINE_BUDGET_S
+    assert resp.status_code == 200
+    assert _decision(resp.json()) == "deny"
+    assert "fail-closed" in _deny_reason(resp.json()).lower()
+
+    t0 = time.monotonic()
+    read = _client().post(PATH, json={
+        "session_id": "pause_read",
+        "tool_name": "Read",
+        "tool_input": {"path": "a.py"},
+    })
+    read_elapsed = time.monotonic() - t0
+    assert read_elapsed <= DEADLINE_BUDGET_S
+    assert _decision(read.json()) == "deny"
+
+
+def test_parallel_pre_tool_and_status_stay_under_healthcheck(monkeypatch):
+    """R2: burst of pre-tool + status while DB is dead must each finish ≤4s."""
+    from backend import database
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", "3.2")
+    monkeypatch.setenv("HERMES_DB_DOWN_COOLDOWN_S", COOLDOWN_ENV)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _blocking_connect(PAUSE_S))
+    monkeypatch.setattr(database, "_get_conn", _raising_conn)
+
+    server, port = _start_uvicorn()
+    try:
+        results: list[tuple[str, float, int, dict]] = []
+        barrier = threading.Barrier(11)
+
+        def _pre():
+            barrier.wait()
+            t0 = time.monotonic()
+            resp = httpx.post(
+                f"http://127.0.0.1:{port}{PATH}",
+                json=BASH,
+                headers={"Authorization": f"Bearer {CANARY}"},
+                timeout=8,
+            )
+            results.append(("pre", time.monotonic() - t0, resp.status_code, resp.json()))
+
+        def _status():
+            barrier.wait()
+            t0 = time.monotonic()
+            resp = httpx.get(f"http://127.0.0.1:{port}/api/status", timeout=8)
+            results.append(("status", time.monotonic() - t0, resp.status_code, resp.json()))
+
+        threads = [threading.Thread(target=_pre, daemon=True) for _ in range(10)]
+        threads.append(threading.Thread(target=_status, daemon=True))
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert len(results) == 11, f"missing results: {len(results)}"
+        for kind, elapsed, code, body in results:
+            assert elapsed <= PRETOOL_BUDGET_S, f"{kind} took {elapsed:.2f}s"
+            assert code == 200
+            if kind == "pre":
+                assert _decision(body) == "deny"
+            else:
+                assert body["db"] == "down"
+                assert body["status"] == "online"
+    finally:
+        server.should_exit = True
+
+
+def test_breaker_instant_deny_then_recovers_without_restart(monkeypatch):
+    """R3: after a hung/failed DB, further calls deny immediately; recovery needs no process restart."""
+    from backend import database
+
+    blocked = {"on": True}
+    original_connect = database.SQLiteBackend.connect
+    original_get_conn = database._get_conn
+
+    def _connect(self):
+        if blocked["on"]:
+            time.sleep(PAUSE_S)
+            raise sqlite3.OperationalError("paused")
+        return original_connect(self)
+
+    def _get_conn():
+        if blocked["on"]:
+            raise sqlite3.OperationalError("paused")
+        return original_get_conn()
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", DEADLINE_ENV)
+    monkeypatch.setenv("HERMES_DB_DOWN_COOLDOWN_S", COOLDOWN_ENV)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _connect)
+    monkeypatch.setattr(database, "_get_conn", _get_conn)
+
+    first = _client().post(PATH, json=BASH)
+    assert _decision(first.json()) == "deny"
+
+    t0 = time.monotonic()
+    second = _client().post(PATH, json=BASH)
+    assert time.monotonic() - t0 < 0.1
+    assert _decision(second.json()) == "deny"
+
+    t0 = time.monotonic()
+    status_down = _client(token=None).get("/api/status")
+    assert time.monotonic() - t0 < 0.1
+    assert status_down.json()["db"] == "down"
+
+    blocked["on"] = False
+    time.sleep(1.2)
+
+    status_up = _client(token=None).get("/api/status")
+    assert status_up.status_code == 200
+    assert status_up.json()["db"] == "up"
+    read = _client().post(PATH, json={
+        "session_id": "recovered_read",
+        "tool_name": "Read",
+        "tool_input": {"path": "a.py"},
+    })
+    assert _decision(read.json()) == "allow"
+
+
+def test_status_stays_fast_when_pool_dispose_blocks(monkeypatch):
+    """C1: dispose/close of paused sockets must not stall /api/status on the event loop."""
+    from backend import database
+
+    class SlowEngine:
+        def dispose(self, close=True):
+            time.sleep(PAUSE_S)
+
+    class FakeBackend:
+        _engine = SlowEngine()
+
+    monkeypatch.setattr(database, "_backend", FakeBackend())
+    monkeypatch.setenv("HERMES_STATUS_DB_DEADLINE_S", "0.5")
+    monkeypatch.setattr(database, "ping_db", lambda: time.sleep(8) or True)
+    monkeypatch.setattr(database, "db_is_down", lambda: False)
+
+    t0 = time.monotonic()
+    resp = _client(token=None).get("/api/status")
+    elapsed = time.monotonic() - t0
+    assert elapsed <= PRETOOL_BUDGET_S
+    assert resp.status_code == 200
+    assert resp.json()["db"] == "down"

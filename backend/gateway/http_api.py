@@ -4,16 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from functools import partial
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from backend.database import db_is_down, mark_db_down, ping_db
+from backend.db_guard import GATEWAY_DB_EXECUTOR, ExecutorFull, gateway_db_deadline_s
 from backend.gateway.hook import claude_output, cursor_output, handle_event
 from backend.gateway.token import PATH, authorize_gateway_request, install_token_redact_filter
 
 router = APIRouter()
 install_token_redact_filter()
 logger = logging.getLogger("hermes.gateway")
+
+
+def _wait_mode() -> bool:
+    return os.environ.get("HERMES_GATEWAY_WAIT", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _deny(fmt: str | None, reason: str):
+    out = cursor_output if fmt == "cursor" else claude_output
+    return out("deny", reason)
 
 
 @router.post(PATH)
@@ -28,10 +41,33 @@ async def pre_tool(request: Request):
     if not isinstance(event, dict):
         return JSONResponse(status_code=400, content={"detail": "invalid JSON"})
     fmt = "cursor" if (request.headers.get("X-Hermes-Hook-Format") or "").strip() == "cursor" else None
+    if db_is_down():
+        return _deny(fmt, "hook: database unreachable (fail-closed)")
+
+    loop = asyncio.get_running_loop()
+    deadline = gateway_db_deadline_s()
+    work = partial(handle_event, event, fmt=fmt)
     try:
-        # Blocking DB/approval work must not stall the event loop (status/health).
-        return await asyncio.to_thread(handle_event, event, fmt=fmt)
+        if _wait_mode():
+            ok = await asyncio.wait_for(
+                loop.run_in_executor(GATEWAY_DB_EXECUTOR, ping_db),
+                timeout=deadline,
+            )
+            if not ok:
+                return _deny(fmt, "hook: database unreachable (fail-closed)")
+            # Approval wait is not DB I/O; keep it off the rejecting gateway pool.
+            return await asyncio.to_thread(work)
+        return await asyncio.wait_for(
+            loop.run_in_executor(GATEWAY_DB_EXECUTOR, work),
+            timeout=deadline,
+        )
+    except asyncio.TimeoutError:
+        mark_db_down()
+        logger.warning("pre-tool database deadline exceeded")
+        return _deny(fmt, "hook: database unreachable (fail-closed)")
+    except ExecutorFull:
+        logger.warning("pre-tool database executor full")
+        return _deny(fmt, "hook: database unreachable (fail-closed)")
     except Exception as exc:
         logger.warning("pre-tool fail-closed (%s)", type(exc).__name__)
-        out = cursor_output if fmt == "cursor" else claude_output
-        return out("deny", f"hook: backend unreachable (fail-closed): {type(exc).__name__}")
+        return _deny(fmt, f"hook: backend unreachable (fail-closed): {type(exc).__name__}")
