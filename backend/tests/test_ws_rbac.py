@@ -50,6 +50,12 @@ def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch) -> str:
 
 
 def _client() -> TestClient:
+    from backend.auth import _MIGRATION_FLAG
+    from backend.database import set_setting
+
+    # TestClient lifespan calls init_db(); without this flag the one-time
+    # upgrade migration would demote users seeded by the test to viewer.
+    set_setting(_MIGRATION_FLAG, "1")
     return TestClient(app)
 
 
@@ -114,6 +120,14 @@ def test_viewer_chat_message_is_denied_without_agent_or_history(monkeypatch: pyt
     after = get_chat_history(chat_id, limit=100)
     assert after == before
     assert not any(marker in (m.get("content") or "") for m in after)
+
+
+def test_operator_jwt_is_operator_from_users_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.auth import check_rbac_permission, get_user_roles
+
+    token = _jwt_for("operator", monkeypatch)
+    assert get_user_roles(token) == ["operator"]
+    assert check_rbac_permission(token, "operator") is True
 
 
 @pytest.mark.parametrize("role", ["operator", "editor", "admin"])
