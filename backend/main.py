@@ -430,6 +430,8 @@ async def get_status():
     else:
         try:
             db_up = await cached_status_ping()
+        except asyncio.CancelledError:
+            db_up = False
         except Exception as exc:
             logger.warning("database ping failed (%s)", type(exc).__name__)
             db_up = False

@@ -355,3 +355,44 @@ def test_script_posts_to_live_queue_and_chain_verifies(monkeypatch, tmp_path):
     finally:
         server.should_exit = True
         thread.join(timeout=3)
+
+
+def test_parallel_pre_tool_keeps_linear_decision_chain(monkeypatch):
+    """Gateway-level: parallel Bash pre-tool must leave a linear hash chain."""
+    from collections import Counter
+    from backend import decision_log as dl
+    from backend.database import _execute
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    client = _client()
+    n_burst, burst_size = 3, 10
+    errors: list[str] = []
+
+    def _post(i: int) -> None:
+        try:
+            resp = client.post(PATH, json={
+                "session_id": f"chain_burst_{i}",
+                "tool_name": "Bash",
+                "tool_input": {"command": f"echo chain-{i}"},
+            })
+            if resp.status_code != 200:
+                errors.append(f"status {resp.status_code}")
+        except Exception as exc:
+            errors.append(str(exc))
+
+    for burst in range(n_burst):
+        threads = [
+            threading.Thread(target=_post, args=(burst * burst_size + i,))
+            for i in range(burst_size)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert not errors, errors
+    hashes = [h for (h,) in _execute("SELECT prev_hash FROM approval_decisions")]
+    forks = {h: n for h, n in Counter(hashes).items() if n > 1}
+    assert forks == {}, f"forked prev_hash count={len(forks)}"
+    result = dl.verify()
+    assert result.ok, f"verify failed: {result.error} seq={result.first_bad_seq}"

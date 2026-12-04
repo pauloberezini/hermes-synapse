@@ -193,7 +193,7 @@ async def test_pause_and_resume_timer():
     timers_paused = scheduler.get_all_timers()
     target_paused = next((t for t in timers_paused if t["id"] == timer_id), None)
     assert target_paused is not None and target_paused["status"] == "paused"
-    assert target_paused["time_left"] == 0
+    assert target_paused["time_left"] > 0
     
     # Resume
     assert scheduler.resume_timer(timer_id) is True
@@ -446,6 +446,44 @@ def test_restore_one_shot_old_format_uses_created_at_plus_duration():
     assert restored is not None
     delta = (restored.trigger.run_date - expected).total_seconds()
     assert abs(delta) < 2.0, f"old-format run_at off by {delta:.3f}s"
+
+
+def test_pause_resume_restore_keeps_shifted_run_at():
+    """Resume must persist the new absolute run_at; restore must keep the shift."""
+    from backend.scheduler import scheduler as sched
+
+    timer_id = scheduler.add_timer("Shift RunAt", 3600, "123")
+    original = sched.get_job(timer_id).trigger.run_date
+    assert scheduler.pause_timer(timer_id) is True
+    time.sleep(2)
+    assert scheduler.resume_timer(timer_id) is True
+    shifted = sched.get_job(timer_id).trigger.run_date
+    assert (shifted - original).total_seconds() >= 1.0
+
+    for job in list(sched.get_jobs()):
+        job.remove()
+    scheduler._timer_meta.clear()
+    scheduler.restore_state()
+    restored = sched.get_job(timer_id)
+    assert restored is not None
+    delta = (restored.trigger.run_date - shifted).total_seconds()
+    assert abs(delta) < 1.0, f"resumed run_at not persisted (shifted {delta:.3f}s)"
+
+
+def test_paused_one_shot_survives_restore_paused():
+    """A paused timer must still be paused after restore_state (process restart)."""
+    from backend.scheduler import scheduler as sched
+
+    timer_id = scheduler.add_timer("Stay Paused", 3600, "123")
+    assert scheduler.pause_timer(timer_id) is True
+    for job in list(sched.get_jobs()):
+        job.remove()
+    scheduler._timer_meta.clear()
+    scheduler.restore_state()
+    timers = scheduler.get_all_timers()
+    target = next((t for t in timers if t["id"] == timer_id), None)
+    assert target is not None
+    assert target["status"] == "paused"
 
 
 def test_restore_one_shot_past_run_at_within_misfire_grace_is_kept():

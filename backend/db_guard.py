@@ -37,6 +37,12 @@ class BoundedQueueExecutor:
 
         try:
             return self._pool.submit(wrapped, *args, **kwargs)
+        except RuntimeError as exc:
+            self._slots.release()
+            msg = str(exc).lower()
+            if "shutdown" in msg or "broken" in msg:
+                raise ExecutorFull("executor reset") from exc
+            raise
         except Exception:
             self._slots.release()
             raise
@@ -185,6 +191,8 @@ async def cached_status_ping() -> bool:
             ok = False
         except ExecutorFull:
             ok = False
+        except asyncio.CancelledError:
+            return False
         except Exception as exc:
             logger.warning("database ping failed (%s)", type(exc).__name__)
             ok = False

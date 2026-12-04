@@ -726,3 +726,66 @@ async def test_event_loop_lag_under_frozen_heartbeat_and_wakeup(monkeypatch):
     assert store_s < 0.25, f"jobstore lookup blocked the loop for {store_s:.2f}s"
     assert lags, "loop probe never ran"
     assert max(lags) < 0.25, f"event loop lag {max(lags):.2f}s"
+
+
+def test_executor_reset_queued_requests_are_200_deny(monkeypatch):
+    """DB hang + more parallel pre-tool than workers: 100% 200 deny, 0 5xx."""
+    from backend import db_guard
+    from backend.db_guard import BoundedQueueExecutor, abandon_hung_db_workers
+
+    tiny = BoundedQueueExecutor(max_workers=2, max_queue=32, thread_name_prefix="hang")
+    db_guard.GATEWAY_DB_EXECUTOR = tiny
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hang(event, *, fmt=None):
+        entered.set()
+        release.wait(timeout=12)
+        time.sleep(8)
+        return _fast_handle(event, fmt=fmt)
+
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", "4")
+    monkeypatch.setattr("backend.gateway.http_api.handle_event", _hang)
+    monkeypatch.setattr("backend.gateway.http_api.db_is_down", lambda: False)
+
+    n = 16
+    server, port = _start_uvicorn()
+    try:
+        results: list[tuple[int, dict | str]] = []
+
+        def _post():
+            try:
+                resp = httpx.post(
+                    f"http://127.0.0.1:{port}{PATH}",
+                    json=BASH,
+                    headers={"Authorization": f"Bearer {CANARY}"},
+                    timeout=8,
+                )
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = resp.text
+                results.append((resp.status_code, body))
+            except Exception as exc:
+                results.append((0, str(exc)))
+
+        threads = [threading.Thread(target=_post, daemon=True) for _ in range(n)]
+        for thread in threads:
+            thread.start()
+        assert entered.wait(timeout=3), "no worker entered handle_event"
+        time.sleep(0.15)
+        abandon_hung_db_workers()
+        for thread in threads:
+            thread.join(timeout=6)
+        assert len(results) == n, f"missing results: {len(results)}"
+        fives = [r for r in results if r[0] >= 500 or r[0] == 0]
+        assert not fives, f"{len(fives)}/{n} 5xx or transport failures: {fives[:3]}"
+        for code, body in results:
+            assert code == 200, (code, body)
+            assert isinstance(body, dict)
+            assert _decision(body) == "deny"
+    finally:
+        release.set()
+        server.should_exit = True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from concurrent.futures import BrokenExecutor, CancelledError as FuturesCancelled
 from functools import partial
 
 from fastapi import APIRouter, Request
@@ -69,6 +70,16 @@ async def pre_tool(request: Request):
     except ExecutorFull:
         logger.warning("pre-tool overloaded (queue cap)")
         return _deny(fmt, "hook: backend overloaded (fail-closed)")
+    except (asyncio.CancelledError, FuturesCancelled, BrokenExecutor):
+        logger.warning("pre-tool cancelled during executor reset")
+        return _deny(fmt, "hook: database unreachable (fail-closed)")
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "shutdown" in msg or "broken" in msg or "executor" in msg:
+            logger.warning("pre-tool executor reset (%s)", type(exc).__name__)
+            return _deny(fmt, "hook: database unreachable (fail-closed)")
+        logger.warning("pre-tool fail-closed (%s)", type(exc).__name__)
+        return _deny(fmt, f"hook: backend unreachable (fail-closed): {type(exc).__name__}")
     except Exception as exc:
         logger.warning("pre-tool fail-closed (%s)", type(exc).__name__)
         return _deny(fmt, f"hook: backend unreachable (fail-closed): {type(exc).__name__}")

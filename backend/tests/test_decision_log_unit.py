@@ -75,6 +75,149 @@ def test_concurrent_appends_keep_linear_chain() -> None:
     assert dl.verify().ok
 
 
+def _forked_prev_hashes() -> dict[str, int]:
+    from collections import Counter
+    from backend.database import _execute
+
+    rows = _execute("SELECT prev_hash FROM approval_decisions")
+    counts = Counter(h for (h,) in rows)
+    return {h: n for h, n in counts.items() if n > 1}
+
+
+def test_postgres_chain_uses_transaction_advisory_lock(monkeypatch) -> None:
+    """Postgres serializes a tenant chain with pg_advisory_xact_lock in the writer xact."""
+    from backend import database
+
+    captured: list[tuple[str, tuple | None]] = []
+
+    class _Cur:
+        def execute(self, sql, params=None):
+            captured.append((str(sql), params))
+
+        def fetchone(self):
+            return (1,)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    fake = object.__new__(database.PostgresBackend)
+    monkeypatch.setattr(database, "_get_backend", lambda: fake)
+    dl._acquire_db_chain_lock(_Conn(), "tenant-a")
+    assert any("pg_advisory_xact_lock" in sql for sql, _ in captured)
+    params = next(p for sql, p in captured if "pg_advisory_xact_lock" in sql)
+    assert params is not None and len(params) == 2
+
+
+def test_chain_lock_is_held_until_commit(monkeypatch) -> None:
+    """Process lock must still be held when the outer transaction commits."""
+    from contextlib import contextmanager
+    from backend.database import SQLiteBackend
+    from backend.governance import ApprovalQueue
+
+    seen = {"locked": None}
+    orig = SQLiteBackend.connect
+
+    class _Probe:
+        def __init__(self, conn):
+            object.__setattr__(self, "_conn", conn)
+
+        def commit(self, *a, **k):
+            seen["locked"] = dl._chain_lock.locked()
+            return self._conn.commit(*a, **k)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def wrapping_connect(self):
+        with orig(self) as conn:
+            yield _Probe(conn)
+
+    monkeypatch.setattr(SQLiteBackend, "connect", wrapping_connect)
+    ApprovalQueue.request_approval("agent", "execute_command", {"command": "echo lock"})
+    assert seen["locked"] is True
+
+
+def test_parallel_request_approval_keeps_linear_chain() -> None:
+    """Outer-tx REQUESTED appends must not share a prev_hash (N>=20 threads)."""
+    from backend.governance import ApprovalQueue
+
+    n = 24
+    errors: list[BaseException] = []
+
+    def _one(i: int) -> None:
+        try:
+            ApprovalQueue.request_approval(
+                "agent",
+                "execute_command",
+                {"command": f"echo {i}"},
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    ts = [threading.Thread(target=_one, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors, errors
+    forks = _forked_prev_hashes()
+    assert forks == {}, f"forked prev_hash count={len(forks)} {forks}"
+    result = dl.verify()
+    assert result.ok, f"verify failed: {result.error} seq={result.first_bad_seq}"
+    assert result.checked >= n
+
+
+def test_postgres_parallel_appends_keep_linear_chain() -> None:
+    """Same N>=20 fork check on live Postgres when HERMES_TEST_POSTGRES_URL is set."""
+    import os
+
+    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
+    if not url:
+        pytest.skip("HERMES_TEST_POSTGRES_URL not set")
+
+    from backend import database as db_mod
+    from backend.governance import ApprovalQueue
+
+    backend = db_mod.PostgresBackend(url)
+    db_mod._set_backend_for_tests(backend)
+    try:
+        db_mod.init_db()
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            for table in ("approval_evidence", "approval_requests", "approval_decisions"):
+                cur.execute(f"DELETE FROM {table}")
+            conn.commit()
+
+        n = 24
+        errors: list[BaseException] = []
+
+        def _one(i: int) -> None:
+            try:
+                ApprovalQueue.request_approval(
+                    "agent",
+                    "execute_command",
+                    {"command": f"echo pg-{i}"},
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        ts = [threading.Thread(target=_one, args=(i,)) for i in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert not errors, errors
+        forks = _forked_prev_hashes()
+        assert forks == {}, f"forked prev_hash count={len(forks)} {forks}"
+        result = dl.verify()
+        assert result.ok, f"verify failed: {result.error} seq={result.first_bad_seq}"
+        assert result.checked >= n
+    finally:
+        db_mod._set_backend_for_tests(db_mod.SQLiteBackend())
+
+
 def test_evidence_update_is_rejected_and_delete_is_allowed() -> None:
     from backend.evidence import build_bundle
     from backend.governance import ApprovalQueue
