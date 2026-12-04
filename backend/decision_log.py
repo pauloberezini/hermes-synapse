@@ -5,11 +5,13 @@ One chain per tenant. ``verify`` recomputes every link from the stored columns.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
 import threading
 import zipfile
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -40,9 +42,107 @@ _HASH_FIELDS = (
 
 _COLUMNS = ("seq", *_HASH_FIELDS, "entry_hash")
 
-# ponytail: one process lock. Per-tenant locks if append throughput matters.
+# Per-tenant process lock, held until the outer commit/rollback so concurrent
+# transactions cannot read the same head. Postgres also takes
+# pg_advisory_xact_lock on the same connection (released with the xact).
+_tenant_locks_guard = threading.Lock()
+_tenant_locks: dict[str, threading.Lock] = {}
 _chain_lock = threading.Lock()
+_tenant_locks["default"] = _chain_lock
 _tx_conn: ContextVar[Any] = ContextVar("_tx_conn", default=None)
+
+
+class ChainLockTimeout(TimeoutError):
+    """Could not serialize the tenant chain before the DB deadline. Fail-closed."""
+
+
+def _lock_wait_s() -> float:
+    try:
+        from backend.db_guard import gateway_db_deadline_s
+        return gateway_db_deadline_s()
+    except Exception:
+        return 3.2
+
+
+def _lock_for(tenant_id: str) -> threading.Lock:
+    with _tenant_locks_guard:
+        lock = _tenant_locks.get(tenant_id)
+        if lock is None:
+            lock = threading.Lock()
+            _tenant_locks[tenant_id] = lock
+        return lock
+
+
+def _advisory_keys(tenant_id: str) -> tuple[int, int]:
+    digest = hashlib.sha256(f"hermes-chain:{tenant_id}".encode()).digest()
+
+    def _i32(chunk: bytes) -> int:
+        n = int.from_bytes(chunk, "big") & 0x7FFFFFFF
+        return n or 1
+
+    return _i32(digest[:4]), _i32(digest[4:8])
+
+
+def _is_lock_timeout(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "timeout",
+            "timed out",
+            "canceling statement",
+            "cancelling statement",
+            "database is locked",
+            "lock wait",
+            "deadlock",
+        )
+    )
+
+
+def _acquire_db_chain_lock(conn: Any, tenant_id: str) -> None:
+    """Hold a DB lock until this transaction commits. Respects statement_timeout."""
+    from backend.database import PostgresBackend, _get_backend
+
+    backend = _get_backend()
+    cur = conn.cursor()
+    try:
+        if isinstance(backend, PostgresBackend):
+            if getattr(conn, "autocommit", None) is True:
+                conn.autocommit = False
+            k1, k2 = _advisory_keys(tenant_id)
+            sql = backend.translate_placeholder("SELECT pg_advisory_xact_lock(?, ?)")
+            cur.execute(sql, (k1, k2))
+            cur.fetchone()
+            return
+        if not getattr(conn, "in_transaction", False):
+            cur.execute("BEGIN IMMEDIATE")
+    except ChainLockTimeout:
+        raise
+    except Exception as exc:
+        if _is_lock_timeout(exc):
+            raise ChainLockTimeout("decision chain busy") from exc
+        raise
+
+
+@contextmanager
+def locked_chain_tx(conn: Any, tenant_id: str = "default"):
+    """Serialize read-head / insert / commit for one tenant chain.
+
+    Caller must commit or rollback before exiting. Process lock is held for
+    that whole span. On Postgres the xact advisory lock is taken first.
+    """
+    lock = _lock_for(tenant_id)
+    if not lock.acquire(timeout=_lock_wait_s()):
+        raise ChainLockTimeout("decision chain busy")
+    token = None
+    try:
+        _acquire_db_chain_lock(conn, tenant_id)
+        token = _tx_conn.set(conn)
+        yield conn
+    finally:
+        if token is not None:
+            _tx_conn.reset(token)
+        lock.release()
 
 
 @dataclass(frozen=True)
@@ -113,12 +213,18 @@ def append(
         "occurred_at": datetime.now(UTC).isoformat(),
         "prev_hash": GENESIS,
     }
-    with _chain_lock:
-        active_conn = _tx_conn.get()
-        if active_conn is not None:
-            from backend.database import _get_backend
-            return _insert(active_conn, _get_backend(), row, immediate=False)
+    from backend.database import _get_backend
+
+    active_conn = _tx_conn.get()
+    if active_conn is not None:
+        return _insert(active_conn, _get_backend(), row, immediate=False)
+    lock = _lock_for(tenant_id)
+    if not lock.acquire(timeout=_lock_wait_s()):
+        raise ChainLockTimeout("decision chain busy")
+    try:
         return _insert_locked(row)
+    finally:
+        lock.release()
 
 
 def history(request_id: int, tenant_id: str | None = None) -> list[dict[str, Any]]:
@@ -461,6 +567,7 @@ def _insert(conn: Any, backend: Any, row: dict[str, Any], *, immediate: bool) ->
     if manage_tx:
         cur.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
+        _acquire_db_chain_lock(conn, row["tenant_id"])
         select_sql = backend.translate_placeholder(
             "SELECT entry_hash FROM approval_decisions WHERE tenant_id = ? ORDER BY seq DESC LIMIT 1"
         )
