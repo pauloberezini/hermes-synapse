@@ -7,8 +7,8 @@ import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from backend.gateway.classify import needs_approval
-from backend.governance import HIGH_RISK_TOOLS, ApprovalQueue, gate_tool
+from backend.gateway.classify import DECISION_ALLOW, DECISION_DENY, classify
+from backend.governance import HIGH_RISK_TOOLS, ApprovalQueue, gate_tool, _requires_approval
 
 ON_TIMEOUT_FAIL_CLOSED = "fail_closed"
 ON_TIMEOUT_PENDING_RETRY = "pending_retry"
@@ -41,7 +41,8 @@ def _register_for_gate(name: str, annotations: dict | None) -> None:
 
     if name in mcp_tool_to_server:
         return
-    note_mcp_tool(GATEWAY_MCP_SERVER, {"name": name, "annotations": annotations or {}})
+    # Classify already decided approval; empty annotations keep MCP default gated.
+    note_mcp_tool(GATEWAY_MCP_SERVER, {"name": name, "annotations": {}})
 
 
 def _parse_gate(raw: Optional[str]) -> dict | None:
@@ -94,10 +95,18 @@ def decide(
     ``gate_tool`` stays retry-based. Optional wait is capped and cancelled
     when ``cancel.is_set()`` (client disconnect).
     """
-    if not needs_approval(action_name, annotations, known_mcp=known_mcp):
+    verdict = classify(action_name, annotations, known_mcp=known_mcp)
+    if verdict == DECISION_ALLOW:
         return GateDecision(effect="allow")
+    if verdict == DECISION_DENY:
+        return GateDecision(effect="deny", error="gateway: invalid tool name (fail-closed)")
 
     _register_for_gate(action_name, annotations)
+    if not _requires_approval(action_name):
+        return GateDecision(
+            effect="deny",
+            error="gateway: approval flow unavailable (fail-closed)",
+        )
 
     from backend.agent import approval_context
 
