@@ -541,7 +541,7 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/request-code', { method: 'POST' });
       const data = await res.json();
-      if (data.status === 'success') {
+      if (res.ok && data.status === 'success') {
         setAuthStatus('sent');
       } else {
         setAuthStatus('error');
@@ -586,6 +586,13 @@ export default function App() {
   };
 
   const handleLogout = useCallback(() => {
+    const token = localStorage.getItem('jarvis_auth_token');
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
     localStorage.removeItem('jarvis_auth_token');
     setIsAuthenticated(false);
     if (wsRef.current) {

@@ -6,6 +6,39 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Fail-closed audit signing
+- Opt-in `HERMES_REQUIRE_SIGNING` (default **false**). Unset keeps generate-on-first-use and warn-and-continue.
+- When `true`, the process refuses to start without a signing key (`FATAL:` on stderr, exit 1). If the key later disappears, `export.signed.json` and `/api/governance/audit/key` return 503. The zip export is unchanged. Periodic checkpoints stay best-effort: a signing failure at runtime does not stop the server.
+- Do not enable on first boot: generate and pin the fingerprint with the flag off, then set `true`. An empty volume with the flag on crash-loops (`restart: unless-stopped`).
+
+### 🎬 7-minute demo stand
+- `make demo` / `make demo-reset` run a scripted agent against real `gate_tool`, approve/reject tied to the exact tool call and arguments and usable once, and offline decision-log verify (no LLM keys; risky tool bodies mocked).
+- Talk track: `docs/demo/DEMO.md`. Headless coverage: `backend/tests/test_demo_flow.py`.
+- The stand pins `CODE_AGENTS_ENABLED=true` on approval/`execute_code` steps and `=false` on the kill-switch beat, so a fail-safe process default cannot change the story.
+- Reject path is a customer-CSV export (`execute_command`), not `rm -rf`. Approvals modal subtitle matches the queue. Terminal GIF is rendered from the cast at a fixed cols/rows size.
+- `make evidence` packs an anonymized sample under `docs/demo/evidence/` from the demo export (hash-chain zip, verifier OK/FAIL, hashed approve/reject list, gate policy). The pack is a demonstration of the zip export, which carries no signatures. The JSON export carries signatures on checkpoints; this sample pack does not include those.
+
+### 🛡️ R1-2: gate `execute_code`
+- Code Engineer / Data Analyst sandbox calls go through `gate_tool` (permission intersection, one-shot HITL tied to the exact tool call and arguments, decision log).
+- Nested orchestrators skip the code/analyst step when `python_sandbox` is not in the effective skill set.
+- Kill switch `CODE_AGENTS_ENABLED` (**default false**); unrecognised and unset values fail closed.
+- **Migration:** installs that relied on the previous default-on behavior must set `CODE_AGENTS_ENABLED=true` in `.env` and recreate the backend.
+
+### 🛡️ Pilot compose hardening
+- OpenAPI-to-MCP proxy (`backend/mcp_openapi_proxy.py`) has no default host; unset `OPENAPI_URL` exits instead of calling a third-party URL.
+- Default `docker-compose.yml` requires `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, and `JWT_SECRET`; refuses known defaults at backend startup when `ENV=production`.
+- Postgres, Qdrant, and the backend API are no longer published. Dashboard binds to `127.0.0.1:9119`.
+- `/var/run/docker.sock` removed; opt-in overlay `docker-compose.docker-sock.yml` with a warning sidecar.
+- Non-root users, `cap_drop: ALL`, `no-new-privileges`, and read-only rootfs where practical. Qdrant API key wired into the backend client.
+- `docker-compose.dev.yml` stays a clearly marked dev-only hot-reload path.
+- `ALLOW_LOCAL_AUTH_FALLBACK` is interpolable from `.env` (default `0`). Set `1` on a VM without Telegram so OTP is written to `backend/data/.current_otp`.
+- Pilot runbook: `docs/pilot-runbook.md` (clean-VM install, measured resources, backup/restore, upgrade/rollback, offline `verify_decision_log.py`).
+- `POST /api/auth/request-code` returns 400/503/500 on failure (body still `{"status":"error","message":"..."}`).
+- Production secret check prints one `FATAL:` line naming the variables and `openssl rand -hex 32`, then exits without a uvicorn traceback.
+
+### 🧹 Hygiene
+- **Private BCM plugin is not in this product.** `backend/bcm/` was already isolated from the tree; leftover schema (`trade_traces`, `self_learning_metrics`), Docker FIX/charting/FRED packages, `GRAPHRAG_API_URL`, gitignore plugin paths, and test fixtures that named the desk are gone. The generic plugin loader stays so other optional `backend/<name>/plugin.py` modules can still register.
+
 ## 🚀 [v1.5.0] - 2026-11-01
 
 ### 🏛️ Hierarchical Governance & Approval System
@@ -15,8 +48,6 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ### 🛡️ Runtime Hardening & Broker Resilience
 - **Database Test Isolation:** Guardrail in `conftest.py` strictly forbidding test suite execution against production databases (`_assert_test_db_isolation`).
-- **cTrader Stale Cache Protection:** Handled broker token expirations and network disconnects gracefully; prevented false-positive trade closure in Watcher during outages.
-- **Session Scheduler Fast-Bail:** Immediate desk-wide blocked state reporting on unverified positions without spawning per-symbol worker subprocesses.
 
 ### 🎨 Visual & Architecture Specs
 - **Daylight Jira-Style Light Theme:** Specification and Graphviz architectural blueprint for Daylight UI theme.
@@ -75,7 +106,7 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ### 🌐 WebSockets & UI Enhancements
 - **Safe JSON Serialization (`json_serial`):** Resolved WebSocket crashes caused by non-serializable `datetime` objects in `ConnectionManager.broadcast` and `/api/ws` init payload.
-- **Human-Readable Task Titles:** Updated session label resolution in frontend (`App.tsx` and `ChatTab.tsx`) so scheduled tasks render human titles (e.g. `BCM Trading`) instead of raw technical UUIDs (`task_...`).
+- **Human-Readable Task Titles:** Updated session label resolution in frontend (`App.tsx` and `ChatTab.tsx`) so scheduled tasks render human titles (e.g. `Daily Digest`) instead of raw technical UUIDs (`task_...`).
 - **Empty Response Protection:** Added fallback handling in `save_message`, `_respond_as_subagent`, and `_trigger_agent_task` to ensure assistant message bubbles are never blank.
 
 ### 🛡️ Open-Source Architecture Alignment

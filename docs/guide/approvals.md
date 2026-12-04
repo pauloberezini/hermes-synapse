@@ -7,6 +7,8 @@ description: Human-in-the-loop approvals in Hermes Synapse - evidence bundles, C
 
 This guide walks through human-in-the-loop governance in Hermes Synapse: tool calls that need authorization capture evidence bundles, record a tamper-evident decision log, and can be checked offline.
 
+A 7-minute stand with no LLM keys: `make demo`. Talk track: [DEMO.md](../demo/DEMO.md).
+
 ---
 
 ## 1. Overview & Architecture
@@ -38,7 +40,7 @@ When an autonomous agent invokes a sensitive action (for example `execute_comman
 
 ### Step 1: Trigger an Approval Request
 
-Use the orchestrator with a Sys Ops step that holds `execute_command`. Do not use the `code` agent: it runs generated Python in a sandbox and never consults the approval gate.
+Use the orchestrator with a Sys Ops step that holds `execute_command`, or a Code Engineer step that holds `execute_code`. Both wait for an approval tied to the exact tool call and arguments, usable once.
 
 From the Web UI Communication Link, ask the orchestrator to run a shell command:
 
@@ -103,7 +105,7 @@ Export the decision log as a zip of `decisions.jsonl`, `evidence/N.json`, a plai
 
 ```bash
 curl -f -H "Authorization: Bearer <TOKEN>" \
-  "http://localhost:8000/api/governance/decisions/export.zip" \
+  "http://127.0.0.1:9119/api/governance/decisions/export.zip" \
   -o decisions.zip
 ```
 
@@ -145,3 +147,5 @@ If a row or hash was altered, the script prints `FAIL seq=N reason` to stderr an
 | `/api/governance/decisions/verify` | `GET` | Run in-database chain verification |
 | `/api/governance/decisions/export` | `GET` | Export the audit zip (`decisions.jsonl`, evidence, manifest, `VERIFY.md`) |
 | `/api/governance/decisions/export.zip` | `GET` | Same archive as `/export` |
+| `/api/governance/decisions/export.signed.json` | `GET` | Signed JSON bundle (records + checkpoints + public key). Offline: `python -m hermes_audit_verify`. See [signed audit log](../security/signed-audit-log.md). |
+| `/api/governance/audit/key` | `GET` | Installation public key and fingerprint |

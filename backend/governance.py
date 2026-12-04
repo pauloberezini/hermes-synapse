@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -33,6 +34,7 @@ LLM_CALL_ESTIMATE_USD = 0.01
 
 HIGH_RISK_TOOLS = frozenset({
     "execute_command",
+    "execute_code",
     "create_obsidian_note",
     "delete_todoist_task",
     "create_subagent",
@@ -459,6 +461,7 @@ class ApprovalQueue:
             d["bundle_hash"] = d["bundle_hash"] or ""
             d["payload"] = ApprovalQueue._mask_payload(d.get("payload"))
             result.append(d)
+        ApprovalQueue._with_approver(result)
         return result
 
     @staticmethod
@@ -494,6 +497,7 @@ class ApprovalQueue:
             d["bundle_hash"] = d["bundle_hash"] or ""
             d["payload"] = ApprovalQueue._mask_payload(d.get("payload"))
             result.append(d)
+        ApprovalQueue._with_approver(result)
         return result
 
     @staticmethod
@@ -523,7 +527,39 @@ class ApprovalQueue:
         detail["bundle"] = json.loads(raw) if raw else None
         detail["agent_name"] = ApprovalQueue._agent_name(raw)
         detail["payload"] = ApprovalQueue._mask_payload(detail.get("payload"))
+        ApprovalQueue._with_approver([detail])
         return detail
+
+    @staticmethod
+    def _approvers_by_request(request_ids: list[int]) -> dict[int, str]:
+        """actor_subject of the APPROVED/REJECTED decision_log row, if any."""
+        if not request_ids:
+            return {}
+        from backend.database import _get_backend
+
+        backend = _get_backend()
+        placeholders = ", ".join("?" * len(request_ids))
+        sql = backend.translate_placeholder(
+            "SELECT request_id, actor_subject FROM approval_decisions "
+            f"WHERE request_id IN ({placeholders}) AND event IN ('APPROVED', 'REJECTED')"
+        )
+        with backend.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, tuple(int(i) for i in request_ids))
+            rows = cursor.fetchall()
+        return {int(row[0]): str(row[1]) for row in rows}
+
+    @staticmethod
+    def _with_approver(rows: list[dict]) -> None:
+        """Attach read-only ``approver`` from the decision log. PENDING stays None."""
+        ids = [
+            int(row["id"])
+            for row in rows
+            if row.get("status") and row["status"] != ApprovalQueue.STATUS_PENDING
+        ]
+        found = ApprovalQueue._approvers_by_request(ids) if ids else {}
+        for row in rows:
+            row["approver"] = found.get(int(row["id"]))
 
     @staticmethod
     def _agent_name(raw_bundle: str | None) -> str:
@@ -551,6 +587,27 @@ class ApprovalQueue:
             cursor.execute(sql, (request_id,))
             row = cursor.fetchone()
         return row[0] if row else None
+
+    @staticmethod
+    def wait_for_decision(
+        request_id: int,
+        timeout_s: float = 50.0,
+        poll_s: float = 0.1,
+        cancel=None,
+    ) -> Optional[str]:
+        """Poll until the request leaves PENDING, or ``timeout_s`` elapses.
+
+        ``cancel`` is an object with ``is_set()`` (a ``threading.Event``).
+        When it fires, return ``CANCELLED`` without consuming the row.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        status = ApprovalQueue.get_status(request_id)
+        while status == ApprovalQueue.STATUS_PENDING and time.monotonic() < deadline:
+            if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+                return "CANCELLED"
+            time.sleep(max(0.01, float(poll_s)))
+            status = ApprovalQueue.get_status(request_id)
+        return status
 
     @staticmethod
     def count_pending() -> int:

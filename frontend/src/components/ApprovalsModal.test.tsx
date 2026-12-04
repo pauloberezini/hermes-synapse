@@ -55,6 +55,12 @@ describe('ApprovalsModal', () => {
     expect(await screen.findByText(/wants to run execute_command for step 1\/2/)).toBeInTheDocument();
   });
 
+  it('does not claim audit or evidence verification', async () => {
+    render(<ApprovalsModal isOpen onClose={() => {}} />);
+    expect(await screen.findByText(/Approve or reject gated tool calls/)).toBeInTheDocument();
+    expect(screen.queryByText(/audit & evidence verification/i)).not.toBeInTheDocument();
+  });
+
   it('lazy-loads evidence on expand and shows plan + truncation chip', async () => {
     render(<ApprovalsModal isOpen onClose={() => {}} />);
     fireEvent.click(await screen.findByRole('button', { name: /show evidence #7/i }));
@@ -94,6 +100,46 @@ describe('ApprovalsModal', () => {
     await waitFor(() => expect(onResolved).toHaveBeenCalled());
     const call = (fetch as any).mock.calls.find((c: any[]) => c[0].endsWith('/resolve'));
     expect(JSON.parse(call[1].body)).toEqual({ decision: 'APPROVED', resolver_note: 'ok' });
+  });
+
+  it('shows who approved on the list and in the expanded claim', async () => {
+    const approved = [{
+      ...summary[0],
+      status: 'APPROVED',
+      approver: 'alice',
+    }];
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/approvals/7')) {
+        return new Response(JSON.stringify({ ...detail, status: 'APPROVED', approver: 'alice' }), { status: 200 });
+      }
+      if (url.includes('/approvals')) {
+        return new Response(JSON.stringify(approved), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as any;
+
+    render(<ApprovalsModal isOpen onClose={() => {}} />);
+    expect(await screen.findByText('by alice')).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /show evidence #7/i }));
+    expect(await screen.findByText(/Approver: alice/)).toBeInTheDocument();
+    expect(screen.getByText('APPROVED')).toBeInTheDocument();
+  });
+
+  it('keeps CONSUMED and still names the human approver', async () => {
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.includes('/approvals')) {
+        return new Response(JSON.stringify([{
+          ...summary[0],
+          status: 'CONSUMED',
+          approver: 'alice',
+        }]), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as any;
+
+    render(<ApprovalsModal isOpen onClose={() => {}} />);
+    expect(await screen.findByText('CONSUMED')).toBeInTheDocument();
+    expect(screen.getByText('by alice')).toBeInTheDocument();
   });
 
   it('paints CONSUMED in slate, not the error red', async () => {

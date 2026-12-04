@@ -122,9 +122,18 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.debug("Could not attach custom loop exception handler: %s", e)
 
+    from backend.runtime_secrets import enforce_runtime_secrets
+    try:
+        enforce_runtime_secrets()
+    except SystemExit as exc:
+        # Skip uvicorn's lifespan traceback; compose still restarts unless-stopped.
+        os._exit(int(exc.code or 1))
+
     # Startup: Initialize DB, Qdrant/RAG and run the Telegram bot
     from backend.database import init_db
     init_db()
+    from backend.audit_signing import enforce_install_key
+    enforce_install_key()
     
     from backend.rag import init_rag
     init_rag()
@@ -243,6 +252,10 @@ async def auth_middleware(request: Request, call_next):
     # Allow public auth routes, status endpoint, and plots (images)
     if path in ("/api/auth/request-code", "/api/auth/verify-code", "/api/status") or path.startswith("/api/plots/"):
         return await call_next(request)
+
+    # Hook API uses HERMES_GATEWAY_TOKEN (not session/JWT/RBAC). Handler enforces it.
+    if path == "/api/gateway/pre-tool":
+        return await call_next(request)
         
     # Apply auth only to API routes
     if not path.startswith("/api/"):
@@ -269,6 +282,9 @@ async def auth_middleware(request: Request, call_next):
 
     return await call_next(request)
 
+from backend.gateway.http_api import router as gateway_hook_router
+app.include_router(gateway_hook_router)
+
 @app.post("/api/auth/request-code")
 async def request_code():
     from backend.auth import generate_otp, write_emergency_otp_file
@@ -277,7 +293,7 @@ async def request_code():
     import asyncio
     
     code = generate_otp()
-    logger.info(f"Generated OTP Code: {code}")
+    logger.info("OTP generated; delivery via Telegram or emergency fallback.")
 
     allow_fallback = (
         os.getenv("ALLOW_LOCAL_AUTH_FALLBACK", "").lower() in ("1", "true", "yes")
@@ -294,7 +310,10 @@ async def request_code():
                 "message": "TELEGRAM_CHAT_ID is not configured; access code saved to local emergency fallback.",
                 "fallback": True
             }
-        return {"status": "error", "message": "TELEGRAM_CHAT_ID is not configured on backend."}
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "TELEGRAM_CHAT_ID is not configured on backend."},
+        )
         
     msg = (
         f"🏛️ **Hermes Authorization Request**\n\n"
@@ -322,7 +341,10 @@ async def request_code():
                         "message": "Telegram bot uninitialized; access code saved to local emergency fallback.",
                         "fallback": True
                     }
-                return {"status": "error", "message": "Telegram bot is not initialized."}
+                return JSONResponse(
+                    status_code=503,
+                    content={"status": "error", "message": "Telegram bot is not initialized."},
+                )
         except Exception as e:
             from backend.mcp_client import _is_transient_network_err
             is_transient = _is_transient_network_err(e) or isinstance(e, (OSError, asyncio.TimeoutError))
@@ -339,23 +361,43 @@ async def request_code():
                         "message": "Telegram network unavailable; access code saved to local emergency fallback.",
                         "fallback": True
                     }
-                return {
-                    "status": "error",
-                    "message": "Telegram service temporarily unreachable due to network error. Please try again in a few moments."
-                }
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "status": "error",
+                        "message": "Telegram service temporarily unreachable due to network error. Please try again in a few moments.",
+                    },
+                )
             else:
                 logger.error(f"Failed to send auth code to Telegram: {e}")
-                return {"status": "error", "message": f"Failed to send code: {str(e)}"}
+                return JSONResponse(
+                    status_code=500,
+                    content={"status": "error", "message": f"Failed to send code: {str(e)}"},
+                )
 
 @app.post("/api/auth/verify-code")
 async def verify_code(req: AuthVerifyRequest):
-    from backend.auth import verify_otp, create_session
-    if verify_otp(req.code):
+    from backend.auth import verify_otp_status, create_session
+    from fastapi import HTTPException
+    status = verify_otp_status(req.code)
+    if status == "ok":
         token = create_session()
         return {"status": "success", "token": token}
-    else:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=401, detail="Invalid or expired access code.")
+    if status == "locked":
+        raise HTTPException(
+            status_code=429,
+            detail="Too many invalid access code attempts. Request a new code.",
+        )
+    raise HTTPException(status_code=401, detail="Invalid or expired access code.")
+
+
+@app.post("/api/auth/logout")
+async def logout(request: Request):
+    from backend.auth import destroy_session
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    destroy_session(token)
+    return {"status": "success"}
 
 from fastapi.staticfiles import StaticFiles
 import os
@@ -979,6 +1021,40 @@ async def export_decisions_api(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+def _signing_unavailable() -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "signing unavailable"})
+
+
+@app.get("/api/governance/decisions/export.signed.json")
+async def export_signed_decisions_api(
+    since: Optional[str] = Query(default=None, alias="from"),
+    until: Optional[str] = Query(default=None, alias="to"),
+    tenant: str = "default",
+) -> Response:
+    """Download a signed JSON audit bundle (records + checkpoints + public key)."""
+    from backend.audit_signing import SigningUnavailable
+    from backend.decision_log import export_signed_bundle
+
+    try:
+        body, filename = export_signed_bundle(tenant, since=since, until=until)
+    except SigningUnavailable:
+        return _signing_unavailable()
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+@app.get("/api/governance/audit/key")
+async def audit_key_api():
+    """Read-only installation public key and fingerprint. Auth via existing middleware."""
+    from backend.audit_signing import SigningUnavailable, ensure_install_key
+
+    try:
+        return ensure_install_key().public_info()
+    except SigningUnavailable:
+        return _signing_unavailable()
 
 @app.post("/api/governance/approvals/{request_id}/resolve")
 async def resolve_approval_api(

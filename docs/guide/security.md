@@ -1,21 +1,22 @@
 ---
 title: Security model
-description: How Hermes Synapse binds approvals to a payload hash, consumes them once, hash-chains the decision log, redacts secrets, and where the gate does not apply (code agent R1-2).
+description: How Hermes Synapse ties approvals to the exact tool call and arguments, consumes them once, hash-chains the decision log, redacts secrets, and gates execute_code.
 ---
 
 # Security model
 
-Hermes Synapse is a **runtime governance layer** for AI agents: high-risk tool calls wait for a human, the approval is bound to a hash of the redacted payload, and every decision is appended to a chain you can verify without the app. It is not a claim that every code path is gated.
+Hermes Synapse is a **runtime governance layer** for AI agents: high-risk tool calls wait for a human, the approval is tied to the exact tool call and arguments and is usable once, and every decision is appended to a chain you can verify without the app. It is not a claim that every code path is gated.
 
 This page describes the mechanisms in the current tree. File references are the source of truth.
 
 ## What is gated
 
-`execute_tool` calls `gate_tool` before the tool body (`backend/tools.py`, `backend/governance.py`).
+`execute_tool` calls `gate_tool` before the tool body (`backend/tools.py`, `backend/governance.py`). `execute_code` (Code Engineer / Data Analyst) calls the same gate before the sandbox POST (`backend/subagents.py`).
 
 Built-in high-risk names (`HIGH_RISK_TOOLS` in `backend/governance.py`):
 
 - `execute_command`
+- `execute_code` (Code Engineer / Data Analyst sandbox)
 - `create_obsidian_note`
 - `delete_todoist_task`
 - `create_subagent`, `update_subagent`, `delete_subagent`
@@ -27,7 +28,7 @@ Plugins extend that set through `high_risk_tools()`. MCP tools use `mcp_tool_nee
 
 The match key is **session id + action + payload**. An approval granted in chat A cannot be spent in chat B. `agent_id` on the request is the session-scoped match key. The display name (for example Sys Ops) is shown in CLAIM and stored in unhashed `links.agent`.
 
-## Payload-bound, single-use approvals
+## Approvals tied to the exact tool call and arguments, usable once
 
 1. First high-risk call → `PENDING`, an `approval_evidence` row, a `REQUESTED` log event. The model sees `PENDING_APPROVAL` and a hint to call again with identical arguments after approval.
 2. The operator opens **Governance Approvals**. CLAIM shows the tool, agent name, session, pretty-printed args, and `bundle_hash`. SOURCE shows the planner step, or the user instruction plus `direct_route` on a direct chat.
@@ -98,7 +99,7 @@ SQLite and Postgres triggers abort `UPDATE`/`DELETE` on `approval_decisions` and
 <figcaption>Each row points at the previous entry_hash. APPROVED is the operator; CONSUMED is system.</figcaption>
 </figure>
 
-This is **tamper-evident**, not a signed or encrypted ledger. Someone who rewrites the whole chain *and* the copy of the head hash you kept can still pass an unpinned check. Pin the head with `--pin`.
+The zip export is **tamper-evident**, not encrypted. Someone who rewrites the whole chain *and* the copy of the head hash you kept can still pass an unpinned check. Pin the head with `--pin`. Signed checkpoints (`docs/security/signed-audit-log.md`) add an Ed25519 signature over the chain head; that stops post-export edits and non-admin rewrites, not root on the host.
 
 ## Verify and export
 
@@ -107,6 +108,8 @@ This is **tamper-evident**, not a signed or encrypted ledger. Someone who rewrit
 | `GET /api/governance/decisions/verify` | Walk the chain, recompute `entry_hash` / `prev_hash`, re-hash stored evidence. |
 | `GET /api/governance/decisions` | Paginated log (`before_seq`, `limit`). |
 | `GET /api/governance/decisions/export` and `/export.zip` | Zip of `decisions.jsonl`, `evidence/<id>.json`, `manifest.json`, `VERIFY.md`. |
+| `GET /api/governance/decisions/export.signed.json` | Signed JSON bundle: records, checkpoints, public key. |
+| `GET /api/governance/audit/key` | Installation public key + fingerprint. |
 | `GET /api/governance/approvals` | Summaries; `payload` is masked. |
 | `POST /api/governance/approvals/{id}/resolve` | `APPROVED` or `REJECTED`. A client-supplied `bundle_hash` in the body is ignored. |
 
@@ -114,7 +117,7 @@ The checker is **not** inside the zip. It lives at `scripts/verify_decision_log.
 
 ```bash
 curl -f -H "Authorization: Bearer <TOKEN>" \
-  "http://localhost:8000/api/governance/decisions/export.zip" -o decisions.zip
+  "http://127.0.0.1:9119/api/governance/decisions/export.zip" -o decisions.zip
 
 python3 scripts/verify_decision_log.py decisions.zip --pin <head_hash>
 ```
@@ -130,8 +133,8 @@ Exit 0 prints `ok checked=N head=H`. Exit 1 prints `FAIL seq=N <reason>`. A miss
 
 ## Login, identity, intersection, budgets
 
-- Dashboard login is a 6-digit OTP (5 minute TTL, single use), printed in the backend log, optionally sent on Telegram, and written to `backend/data/.current_otp` (mode `0600`) as a fallback (`backend/auth.py`).
-- Local OTP sessions live in an in-memory set. A backend restart drops them (R2-6).
+- Dashboard login is a 6-digit OTP (5 minute TTL, single use, hashed in the database, 5 failed attempts lock the code out). It is sent on Telegram and, in development, written to `backend/data/.current_otp` (mode `0600`). The plaintext code is not written to logs (`backend/auth.py`).
+- Local OTP sessions are stored as SHA-256 token hashes in `auth_sessions` (12h sliding TTL, logout sets `revoked_at`) so they survive restarts and work across replicas.
 - Optional `JWT_SECRET` enables HS256 JWT sessions (`alg=none` is rejected). Roles: admin > editor > operator > viewer.
 - Child tools = child skills ∩ parent skills. Auto-hire uses the same cap (`backend/agent_factory.py`).
 - `BudgetGuard` enforces per-session and global USD caps before LLM calls.
@@ -142,15 +145,19 @@ Do not write "everything is gated." These items are open on `main`:
 
 | ID | Meaning |
 |---|---|
-| **R1-2** | **Code Engineer** and **Data Analyst** run generated Python via `CodeAgent.run_and_correct` → `execute_code`. That path never calls `gate_tool`. Retry-based gating also does not fit generated code: the script changes every turn. Treat the code-agent sandbox as out of the approval gate until a replay-the-approved-source path exists. |
+| **R1-2** | Closed. `execute_code` is in `HIGH_RISK_TOOLS` and calls `gate_tool` before the sandbox POST. The approval is tied to the exact tool call and arguments (`{"code": ...}`), and is usable once. Auto-correction does not run on PENDING/REJECTED; a corrected script is a new payload. Nested orchestrators skip the code/analyst step when `python_sandbox` is not in the effective skill set. `CODE_AGENTS_ENABLED` (default false) is a fail-closed kill switch. |
 | **R2-4** | Raw tool args remain in `approval_requests.payload` for matching. Evidence and HTTP responses are masked. |
 | **R2-2** | A `REJECTED` call stays rejected for that session with no cooldown. |
-| **R2-6** | OTP sessions are not persisted across process restarts. |
+| **R2-6** | OTP sessions persist in `auth_sessions` (hash + TTL + revoke). |
 | **R3-1** | `COMPLEXITY_ROUTING` from the environment can leak into `backend/tests/test_agent.py` (test isolation, not a runtime bypass). |
 | Hash coverage | `bundle_hash` does not cover `description` / `links` / excerpts. |
-| Verifier | Tamper-evident with `--pin`. Not a signature. |
+| Verifier | Zip + `--pin` is tamper-evident and carries no signatures. The JSON export carries signatures on checkpoints. Signed JSON + `python -m hermes_audit_verify` is a signature over checkpoints; the key is on-host (see [signed audit log](../security/signed-audit-log.md)). |
 | PIIGuard | Known regexes only. |
 
-Demo guidance: use Sys Ops `execute_command`. Do not present the code agent as gated.
+Demo guidance: Sys Ops `execute_command` and Code Engineer `execute_code` both wait for Approve, then a retry of the identical payload.
+
+## Compose defaults (pilot)
+
+`docker compose up` requires `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, and a 32+ character `JWT_SECRET`. The dashboard binds to `127.0.0.1:9119`. Postgres, Qdrant, and port 8000 are not published. Containers drop capabilities and run as non-root where practical. `/var/run/docker.sock` is not mounted; the opt-in overlay is host-root equivalent. Details: [Getting started — Pilot deployment](./getting-started.md#pilot-deployment).
 
 Operator walkthrough: [Approvals](./approvals.md). Product roadmap: [ROADMAP.md](https://github.com/pauloberezini/hermes-synapse/blob/main/ROADMAP.md).
