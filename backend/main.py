@@ -281,6 +281,15 @@ async def auth_middleware(request: Request, call_next):
 from backend.gateway.http_api import router as gateway_hook_router
 app.include_router(gateway_hook_router)
 
+
+def _require_rbac_role(request: Request, role: str, detail: str) -> None:
+    from backend.auth import check_rbac_permission
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, role):
+        raise HTTPException(status_code=403, detail=detail)
+
 @app.post("/api/auth/request-code")
 async def request_code():
     from backend.auth import generate_otp, write_emergency_otp_file
@@ -453,7 +462,8 @@ async def get_config():
     }
 
 @app.post("/api/config")
-async def update_config(update: ConfigUpdate):
+async def update_config(request: Request, update: ConfigUpdate):
+    _require_rbac_role(request, "admin", "Updating agent config requires admin role")
     if update.system_prompt is not None:
         agent_instance.update_system_prompt(update.system_prompt)
     if update.model is not None:
@@ -473,7 +483,8 @@ async def get_settings():
     return {"language": get_setting("language") or "en"}
 
 @app.post("/api/settings")
-async def update_settings(update: SettingsUpdate):
+async def update_settings(request: Request, update: SettingsUpdate):
+    _require_rbac_role(request, "admin", "Updating settings requires admin role")
     from backend.database import set_setting, get_setting
     if update.language is not None:
         set_setting("language", update.language)
@@ -618,11 +629,12 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     }
 
 @app.post("/api/parse-pdf")
-async def parse_pdf(file: UploadFile = File(...)):
+async def parse_pdf(request: Request, file: UploadFile = File(...)):
     """
     Extract plain text from an uploaded PDF using pypdf (OSS, pure-Python).
     Returns { text, pages, truncated } — text is capped at 500 KB.
     """
+    _require_rbac_role(request, "editor", "PDF parsing requires editor or admin role")
     import io
     from fastapi import HTTPException
     MAX_TEXT_BYTES = 500 * 1024  # 500 KB extracted text limit for PDF
@@ -677,7 +689,8 @@ async def parse_pdf(file: UploadFile = File(...)):
 async def list_uploads():
     import os
     uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "uploads")
-    os.makedirs(uploads_dir, exist_ok=True)
+    if not os.path.isdir(uploads_dir):
+        return []
     try:
         files = os.listdir(uploads_dir)
         result = []
@@ -705,13 +718,15 @@ async def get_reminders_api():
     return get_all_reminders()
 
 @app.delete("/api/reminders/{reminder_id}")
-async def cancel_reminder_api(reminder_id: str):
+async def cancel_reminder_api(request: Request, reminder_id: str):
+    _require_rbac_role(request, "editor", "Reminder changes require editor or admin role")
     from backend.scheduler import cancel_recurring_reminder
     ok = cancel_recurring_reminder(reminder_id)
     return {"status": "cancelled" if ok else "not_found", "reminder_id": reminder_id}
 
 @app.post("/api/timers")
-async def create_timer_api(task: ScheduledTaskCreate):
+async def create_timer_api(request: Request, task: ScheduledTaskCreate):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import add_timer, add_alarm, add_recurring_reminder, add_cron_reminder
     chat_id = "dashboard"
     try:
@@ -741,7 +756,8 @@ async def create_timer_api(task: ScheduledTaskCreate):
         return JSONResponse(status_code=400, content={"status": "failed", "error": str(e)})
 
 @app.delete("/api/timers/{timer_id}")
-async def cancel_timer_api(timer_id: str):
+async def cancel_timer_api(request: Request, timer_id: str):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import cancel_timer_or_alarm, cancel_recurring_reminder
     ok = cancel_timer_or_alarm(timer_id)
     if not ok:
@@ -749,7 +765,8 @@ async def cancel_timer_api(timer_id: str):
     return {"status": "cancelled" if ok else "not_found", "timer_id": timer_id}
 
 @app.put("/api/timers/{timer_id}")
-async def update_timer_api(timer_id: str, task: ScheduledTaskCreate):
+async def update_timer_api(request: Request, timer_id: str, task: ScheduledTaskCreate):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import update_timer
     try:
         ok = update_timer(
@@ -771,7 +788,8 @@ async def update_timer_api(timer_id: str, task: ScheduledTaskCreate):
         return JSONResponse(status_code=400, content={"status": "failed", "error": str(e)})
 
 @app.post("/api/timers/{timer_id}/run")
-async def run_timer_now_api(timer_id: str):
+async def run_timer_now_api(request: Request, timer_id: str):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import trigger_timer_now
     try:
         ok = trigger_timer_now(timer_id)
@@ -783,7 +801,8 @@ async def run_timer_now_api(timer_id: str):
         return JSONResponse(status_code=400, content={"status": "failed", "error": str(e)})
 
 @app.post("/api/timers/{timer_id}/pause")
-async def pause_timer_api(timer_id: str):
+async def pause_timer_api(request: Request, timer_id: str):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import pause_timer
     try:
         ok = pause_timer(timer_id)
@@ -795,7 +814,8 @@ async def pause_timer_api(timer_id: str):
         return JSONResponse(status_code=400, content={"status": "failed", "error": str(e)})
 
 @app.post("/api/timers/{timer_id}/resume")
-async def resume_timer_api(timer_id: str):
+async def resume_timer_api(request: Request, timer_id: str):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import resume_timer
     try:
         ok = resume_timer(timer_id)
@@ -807,7 +827,8 @@ async def resume_timer_api(timer_id: str):
         return JSONResponse(status_code=400, content={"status": "failed", "error": str(e)})
 
 @app.post("/api/timers/{timer_id}/restart")
-async def restart_timer_api(timer_id: str):
+async def restart_timer_api(request: Request, timer_id: str):
+    _require_rbac_role(request, "editor", "Timer changes require editor or admin role")
     from backend.scheduler import restart_timer
     try:
         ok = restart_timer(timer_id)
@@ -845,7 +866,8 @@ def _dag_cycle_message() -> str:
 
 
 @app.post("/api/subagents")
-async def save_subagent_api(subagent: SubagentUpdate):
+async def save_subagent_api(request: Request, subagent: SubagentUpdate):
+    _require_rbac_role(request, "admin", "Subagent changes require admin role")
     from backend.database import DagCycleError, save_subagent
     # Basic slug validation for ID
     import re
@@ -869,7 +891,8 @@ async def save_subagent_api(subagent: SubagentUpdate):
     return {"status": "success", "id": clean_id}
 
 @app.post("/api/subagents/positions")
-async def update_subagent_positions_api(update: SubagentPositionsUpdate):
+async def update_subagent_positions_api(request: Request, update: SubagentPositionsUpdate):
+    _require_rbac_role(request, "admin", "Subagent changes require admin role")
     from backend.database import _rowcount
     try:
         for pos in update.positions:
@@ -880,7 +903,8 @@ async def update_subagent_positions_api(update: SubagentPositionsUpdate):
         return {"status": "error", "message": str(e)}
 
 @app.post("/api/subagents/{subagent_id}/confirm")
-async def confirm_subagent_api(subagent_id: str):
+async def confirm_subagent_api(request: Request, subagent_id: str):
+    _require_rbac_role(request, "admin", "Subagent changes require admin role")
     from backend.database import get_subagent, set_hire_status
     if not get_subagent(subagent_id):
         return JSONResponse(status_code=404, content={"status": "failed", "error": "not found"})
@@ -888,7 +912,8 @@ async def confirm_subagent_api(subagent_id: str):
     return {"status": "success", "id": subagent_id, "hire_status": "active"}
 
 @app.delete("/api/subagents/{subagent_id}")
-async def delete_subagent_api(subagent_id: str):
+async def delete_subagent_api(request: Request, subagent_id: str):
+    _require_rbac_role(request, "admin", "Subagent changes require admin role")
     from backend.database import delete_subagent
     ok = delete_subagent(subagent_id)
     return {"status": "success" if ok else "failed"}
@@ -934,7 +959,8 @@ async def get_rss_nodes_api():
     return db_get_all_rss_nodes()
 
 @app.post("/api/rss/nodes")
-async def create_rss_node_api(payload: RSSNodeCreate):
+async def create_rss_node_api(request: Request, payload: RSSNodeCreate):
+    _require_rbac_role(request, "editor", "RSS changes require editor or admin role")
     from backend.database import db_create_rss_node
     import re
     clean_id = re.sub(r'[^a-zA-Z0-9_-]', '', payload.id).lower()
@@ -956,7 +982,8 @@ async def create_rss_node_api(payload: RSSNodeCreate):
     return {"status": "success", "node": res}
 
 @app.put("/api/rss/nodes/{node_id}")
-async def update_rss_node_api(node_id: str, payload: RSSNodeUpdate):
+async def update_rss_node_api(request: Request, node_id: str, payload: RSSNodeUpdate):
+    _require_rbac_role(request, "editor", "RSS changes require editor or admin role")
     from backend.database import db_update_rss_node, db_get_rss_node
     ok = db_update_rss_node(
         node_id=node_id,
@@ -976,20 +1003,23 @@ async def update_rss_node_api(node_id: str, payload: RSSNodeUpdate):
     return {"status": "success", "node": db_get_rss_node(node_id)}
 
 @app.post("/api/rss/nodes/positions")
-async def update_rss_node_positions_api(payload: RSSNodePositionsUpdate):
+async def update_rss_node_positions_api(request: Request, payload: RSSNodePositionsUpdate):
+    _require_rbac_role(request, "editor", "RSS changes require editor or admin role")
     from backend.database import db_update_rss_node
     for pos in payload.positions:
         db_update_rss_node(pos.id, x=pos.x, y=pos.y)
     return {"status": "success"}
 
 @app.delete("/api/rss/nodes/{node_id}")
-async def delete_rss_node_api(node_id: str):
+async def delete_rss_node_api(request: Request, node_id: str):
+    _require_rbac_role(request, "editor", "RSS changes require editor or admin role")
     from backend.database import db_delete_rss_node
     ok = db_delete_rss_node(node_id)
     return {"status": "success" if ok else "failed"}
 
 @app.post("/api/rss/nodes/{node_id}/fetch")
-async def fetch_rss_node_api(node_id: str):
+async def fetch_rss_node_api(request: Request, node_id: str):
+    _require_rbac_role(request, "editor", "RSS changes require editor or admin role")
     from backend.rss_service import fetch_and_save_node_rss
     res = fetch_and_save_node_rss(node_id)
     return res
@@ -1115,7 +1145,27 @@ async def export_signed_decisions_api(
 @app.get("/api/governance/audit/key")
 async def audit_key_api():
     """Read-only installation public key and fingerprint. Auth via existing middleware."""
+    from backend.audit_signing import SigningUnavailable, load_install_key
+
+    try:
+        key = load_install_key()
+    except SigningUnavailable:
+        return _signing_unavailable()
+    if key is None:
+        raise HTTPException(status_code=404, detail="audit signing key not found")
+    return key.public_info()
+
+
+@app.post("/api/governance/audit/key")
+async def create_audit_key_api(request: Request):
+    """Create the installation signing key if missing. Admin only."""
+    from backend.auth import check_rbac_permission
     from backend.audit_signing import SigningUnavailable, ensure_install_key
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "admin"):
+        raise HTTPException(status_code=403, detail="Creating the audit signing key requires admin role")
 
     try:
         return ensure_install_key().public_info()
@@ -1154,7 +1204,8 @@ async def get_budget_api(session_id: str):
     return BudgetGuard.get_spend_summary(session_id)
 
 @app.post("/api/governance/budget/{session_id}")
-async def update_budget_api(session_id: str, body: BudgetUpdateRequest):
+async def update_budget_api(request: Request, session_id: str, body: BudgetUpdateRequest):
+    _require_rbac_role(request, "editor", "Budget changes require editor or admin role")
     from backend.database import _execute
     # UPDATE alone is a no-op when the session has no metadata row yet.
     _execute(
@@ -1181,7 +1232,8 @@ async def get_presets_api():
     return list_presets()
 
 @app.post("/api/subagents/presets/{preset_id}/load")
-async def load_preset_api(preset_id: str):
+async def load_preset_api(request: Request, preset_id: str):
+    _require_rbac_role(request, "admin", "Loading agent presets requires admin role")
     from backend.presets import load_preset
     ok = load_preset(preset_id)
     if not ok:
@@ -1213,7 +1265,8 @@ async def get_tasks_api(status: Optional[str] = None, assigned_agent_id: Optiona
     return db_get_tasks(status=status, assigned_agent_id=assigned_agent_id)
 
 @app.post("/api/tasks")
-async def create_task_api(body: TaskCreateRequest):
+async def create_task_api(request: Request, body: TaskCreateRequest):
+    _require_rbac_role(request, "editor", "Task changes require editor or admin role")
     from backend.database import db_create_task
     task_id = db_create_task(
         title=body.title,
@@ -1224,7 +1277,8 @@ async def create_task_api(body: TaskCreateRequest):
     return {"status": "success", "id": task_id}
 
 @app.post("/api/tasks/{task_id}/checkout")
-async def checkout_task_api(task_id: int, body: TaskCheckoutRequest):
+async def checkout_task_api(request: Request, task_id: int, body: TaskCheckoutRequest):
+    _require_rbac_role(request, "editor", "Task changes require editor or admin role")
     from backend.database import db_checkout_task
     res = db_checkout_task(task_id, body.agent_id, body.lock_duration_seconds)
     if res.get("status") == "error":
@@ -1234,7 +1288,8 @@ async def checkout_task_api(task_id: int, body: TaskCheckoutRequest):
     return res
 
 @app.post("/api/tasks/{task_id}/pulse")
-async def pulse_task_api(task_id: int, max_steps: int = 1):
+async def pulse_task_api(request: Request, task_id: int, max_steps: int = 1):
+    _require_rbac_role(request, "editor", "Task changes require editor or admin role")
     from backend.orchestrator import run_orchestration_pulse
     api_key = os.environ.get("OPENROUTER_API_KEY", "")
     model = os.environ.get("LLM_MODEL", "ollama/llama3")
@@ -1246,7 +1301,8 @@ async def pulse_task_api(task_id: int, max_steps: int = 1):
     return res
 
 @app.put("/api/tasks/{task_id}")
-async def update_task_api(task_id: int, body: TaskUpdateRequest):
+async def update_task_api(request: Request, task_id: int, body: TaskUpdateRequest):
+    _require_rbac_role(request, "editor", "Task changes require editor or admin role")
     from backend.database import db_update_task
     ok = db_update_task(
         task_id,
@@ -1261,7 +1317,8 @@ async def update_task_api(task_id: int, body: TaskUpdateRequest):
     return {"status": "success", "id": task_id}
 
 @app.delete("/api/tasks/{task_id}")
-async def delete_task_api(task_id: int):
+async def delete_task_api(request: Request, task_id: int):
+    _require_rbac_role(request, "editor", "Task changes require editor or admin role")
     from backend.database import db_delete_task
     ok = db_delete_task(task_id)
     return {"status": "success" if ok else "failed"}
@@ -1348,8 +1405,9 @@ class SkillRegistrationPayload(BaseModel):
 
 
 @app.post("/api/marketplace/register")
-async def register_marketplace_skill_api(payload: SkillRegistrationPayload):
+async def register_marketplace_skill_api(request: Request, payload: SkillRegistrationPayload):
     """Dynamically registers a community skill into the Hermes Marketplace registry and DB."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from hermes_sdk.types import SkillManifest, ToolSchema
     from hermes_sdk.skill import get_registry
     from backend.marketplace.lifecycle import LifecycleManager, MarketplaceSkillManifest
@@ -1385,24 +1443,27 @@ async def register_marketplace_skill_api(payload: SkillRegistrationPayload):
 
 
 @app.post("/api/marketplace/skills/{skill_id}/install")
-async def install_marketplace_skill_api(skill_id: str):
+async def install_marketplace_skill_api(request: Request, skill_id: str):
     """1-Click installation endpoint for a marketplace skill."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.marketplace.lifecycle import LifecycleManager
     result = LifecycleManager.install_skill(skill_id)
     return {"status": "success", "message": f"Skill '{skill_id}' installed.", "skill": result}
 
 
 @app.post("/api/marketplace/skills/{skill_id}/uninstall")
-async def uninstall_marketplace_skill_api(skill_id: str):
+async def uninstall_marketplace_skill_api(request: Request, skill_id: str):
     """Uninstalls a marketplace skill."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.marketplace.lifecycle import LifecycleManager
     result = LifecycleManager.uninstall_skill(skill_id)
     return {"status": "success", "message": f"Skill '{skill_id}' uninstalled.", "skill": result}
 
 
 @app.post("/api/marketplace/skills/{skill_id}/configure")
-async def configure_marketplace_skill_api(skill_id: str, config: Dict[str, Any]):
+async def configure_marketplace_skill_api(request: Request, skill_id: str, config: Dict[str, Any]):
     """Saves environment variable configuration for an installed skill."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.marketplace.lifecycle import LifecycleManager
     result = LifecycleManager.save_skill_config(skill_id, config)
     return result
@@ -1417,15 +1478,17 @@ async def get_skill_telemetry_api(skill_id: str):
 
 
 @app.post("/api/marketplace/skills/{skill_id}/checkout")
-async def checkout_skill_billing_api(skill_id: str, redirect_url: str = "http://localhost:9119"):
+async def checkout_skill_billing_api(request: Request, skill_id: str, redirect_url: str = "http://localhost:9119"):
     """Generates payment checkout session via configured BillingAdapter (Phase 5)."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.marketplace.billing_adapter import get_billing_adapter
     adapter = get_billing_adapter()
     session = await adapter.create_checkout_session(user_id="default_user", skill_id=skill_id, redirect_url=redirect_url)
     return session
 @app.post("/api/marketplace/skills/{skill_id}/verify")
-async def verify_skill_billing_api(skill_id: str, payload: Dict[str, Any]):
+async def verify_skill_billing_api(request: Request, skill_id: str, payload: Dict[str, Any]):
     """Verifies a newly purchased license or JWT token."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.marketplace.billing_adapter import get_billing_adapter
     adapter = get_billing_adapter()
     is_entitled = await adapter.check_entitlement(user_id="default_user", skill_id=skill_id)
@@ -1463,8 +1526,9 @@ async def get_billing_usage_api(user_id: str = "default_user"):
     return {"status": "success", "data": usage}
 
 @app.post("/api/marketplace/developer/onboard")
-async def developer_onboard_api(developer_id: str = "default_user", redirect_url: str = "http://localhost:9119"):
+async def developer_onboard_api(request: Request, developer_id: str = "default_user", redirect_url: str = "http://localhost:9119"):
     """Initiates Stripe Connect onboarding for a developer."""
+    _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     try:
         import stripe
     except ImportError:
@@ -1636,8 +1700,9 @@ async def get_mesh_peers_api(active_only: bool = True):
 
 
 @app.post("/api/mesh/peers/register")
-async def register_mesh_peer_api(peer_data: Dict[str, Any]):
+async def register_mesh_peer_api(request: Request, peer_data: Dict[str, Any]):
     """Registers or updates a P2P agent node in the Hermes Mesh network."""
+    _require_rbac_role(request, "admin", "Mesh changes require admin role")
     from backend.mesh import get_mesh_router, MeshPeerManifest
     router = get_mesh_router()
     manifest = MeshPeerManifest(**peer_data)
@@ -1649,8 +1714,9 @@ async def register_mesh_peer_api(peer_data: Dict[str, Any]):
 
 
 @app.post("/api/mesh/dispatch")
-async def dispatch_mesh_task_api(task_data: Dict[str, Any]):
+async def dispatch_mesh_task_api(request: Request, task_data: Dict[str, Any]):
     """Dispatches a task payload to a target peer node in the P2P agent mesh network."""
+    _require_rbac_role(request, "admin", "Mesh changes require admin role")
     from backend.mesh import get_mesh_router, MeshTaskPayload
     router = get_mesh_router()
     payload = MeshTaskPayload(**task_data)
@@ -1659,8 +1725,9 @@ async def dispatch_mesh_task_api(task_data: Dict[str, Any]):
 
 
 @app.post("/api/skills/distill/auto")
-async def trigger_auto_distillation_api(min_steps: int = 3, limit: int = 10):
+async def trigger_auto_distillation_api(request: Request, min_steps: int = 3, limit: int = 10):
     """Triggers an automatic distillation scan over recent successful multi-step decision logs."""
+    _require_rbac_role(request, "editor", "Skill distillation requires editor or admin role")
     from backend.skill_loop import get_skill_distiller
     distiller = get_skill_distiller()
     distilled = distiller.process_undistilled_logs(min_steps=min_steps, limit=limit)
@@ -1672,8 +1739,9 @@ async def trigger_auto_distillation_api(min_steps: int = 3, limit: int = 10):
 
 
 @app.post("/api/skills/distill/{log_id}")
-async def trigger_single_log_distillation_api(log_id: int):
+async def trigger_single_log_distillation_api(request: Request, log_id: int):
     """Distills a specific decision log entry by ID into a reusable SKILL.md file."""
+    _require_rbac_role(request, "editor", "Skill distillation requires editor or admin role")
     from backend.database import get_decision_logs, db_is_log_distilled
     logs = get_decision_logs(limit=200)
     target_log = next((l for l in logs if l.get("id") == log_id), None)
@@ -1692,6 +1760,7 @@ async def trigger_single_log_distillation_api(log_id: int):
     saved_skill = distiller.save_and_index_skill(skill_dict)
     return {"status": "success", "skill": saved_skill}
 
+# In-process list cache. TTL 3600s bounds provider calls (including from viewers).
 _models_cache = {"data": None, "timestamp": 0}
 
 @app.get("/api/models")
@@ -1889,13 +1958,15 @@ async def get_market_alerts():
     return price_monitor.get_alerts()
 
 @app.post("/api/market/alerts")
-async def create_market_alert(req: PriceAlertRequest):
+async def create_market_alert(request: Request, req: PriceAlertRequest):
+    _require_rbac_role(request, "editor", "Market alert changes require editor or admin role")
     from backend.price_monitor import price_monitor
     alert = price_monitor.add_alert(req.symbol, req.target_price, req.condition, "dashboard")
     return {"status": "success", "alert": alert}
 
 @app.delete("/api/market/alerts/{alert_id}")
-async def cancel_market_alert(alert_id: str):
+async def cancel_market_alert(request: Request, alert_id: str):
+    _require_rbac_role(request, "editor", "Market alert changes require editor or admin role")
     from backend.price_monitor import price_monitor
     ok = price_monitor.cancel_alert(alert_id)
     return {"status": "cancelled" if ok else "not_found"}
@@ -1910,7 +1981,8 @@ async def get_activity_logs_api(limit: int = 100):
     return logs
 
 @app.delete("/api/activity/logs")
-async def clear_activity_logs_api():
+async def clear_activity_logs_api(request: Request):
+    _require_rbac_role(request, "admin", "Clearing activity logs requires admin role")
     from backend.database import clear_activity_logs
     from backend.activity_logger import ACTIVITY_LOGS
     clear_activity_logs()
@@ -2022,8 +2094,9 @@ class SessionAgentPayload(BaseModel):
     agent_id: str
 
 @app.post("/api/history/{session_id}/agent")
-async def set_session_agent(session_id: str, payload: SessionAgentPayload):
+async def set_session_agent(request: Request, session_id: str, payload: SessionAgentPayload):
     """Updates the target agent/orchestrator ID for a session in the DB."""
+    _require_rbac_role(request, "editor", "History changes require editor or admin role")
     from backend.database import save_session_metadata, get_session_title
     try:
         title = get_session_title(session_id) or session_id
@@ -2038,7 +2111,8 @@ async def get_history_api(chat_id: str, limit: int = 40):
     return get_chat_history(chat_id, limit=limit)
 
 @app.delete("/api/history/{chat_id}")
-async def delete_history_api(chat_id: str):
+async def delete_history_api(request: Request, chat_id: str):
+    _require_rbac_role(request, "editor", "History changes require editor or admin role")
     from backend.database import clear_chat_history, delete_session_title
     from backend.scheduler import cancel_timer_or_alarm, cancel_recurring_reminder
     clear_chat_history(chat_id)
@@ -2100,8 +2174,9 @@ async def export_session_trajectory(
 
 
 @app.post("/api/history/{session_id}/archive")
-async def archive_history_session(session_id: str):
+async def archive_history_session(request: Request, session_id: str):
     """Archives a session by renaming its session_id in the DB."""
+    _require_rbac_role(request, "editor", "History changes require editor or admin role")
     from backend.database import _rowcount
     try:
         _rowcount("UPDATE messages SET session_id = ? WHERE session_id = ?", (f"archive_{session_id}", session_id))
@@ -2111,8 +2186,9 @@ async def archive_history_session(session_id: str):
         return {"status": "error", "message": str(e)}
 
 @app.post("/api/history/{session_id}/fork")
-async def fork_history_session(session_id: str):
+async def fork_history_session(request: Request, session_id: str):
     """Forks a session by duplicating its messages to a new session_id."""
+    _require_rbac_role(request, "editor", "History changes require editor or admin role")
     from backend.database import _execute, get_session_title, save_session_title
     import time
     new_session_id = f"{session_id}_fork_{int(time.time())}"
@@ -2136,8 +2212,9 @@ class RenameSessionPayload(BaseModel):
     title: str
 
 @app.post("/api/history/{session_id}/rename")
-async def rename_history_session(session_id: str, payload: RenameSessionPayload):
+async def rename_history_session(request: Request, session_id: str, payload: RenameSessionPayload):
     """Updates the custom title for a session in the DB."""
+    _require_rbac_role(request, "editor", "History changes require editor or admin role")
     from backend.database import save_session_title
     try:
         save_session_title(session_id, payload.title)
@@ -2265,10 +2342,18 @@ async def obsidian_delete_note(request: Request, path: str):
     
     return {"status": "success", "message": f"Note {path} deleted successfully."}
 
+# Client-to-server WebSocket types. Unlisted types are ignored (no writes).
+# Read-only types: authenticated viewer and up. Write/run types name a minimum role.
+WS_READONLY_CLIENT_TYPES = frozenset()
+WS_CLIENT_MESSAGE_ROLES = {
+    "chat_message": "operator",  # runs the agent, writes history, may attach files
+}
+
+
 @app.websocket("/api/ws")
 async def websocket_endpoint(websocket: WebSocket):
     token = websocket.query_params.get("token")
-    from backend.auth import validate_session
+    from backend.auth import check_rbac_permission, validate_session
     if not token or not validate_session(token):
         await websocket.accept()
         await websocket.close(code=1008)
@@ -2300,7 +2385,21 @@ async def websocket_endpoint(websocket: WebSocket):
             try:
                 import json
                 msg = json.loads(data)
-                if msg.get("type") == "chat_message":
+                msg_type = msg.get("type")
+                if msg_type in WS_READONLY_CLIENT_TYPES:
+                    continue
+                required_role = WS_CLIENT_MESSAGE_ROLES.get(msg_type)
+                if required_role is None:
+                    continue
+                if not check_rbac_permission(token, required_role):
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "code": "forbidden",
+                        "required_role": required_role,
+                        "message": f"This action requires {required_role} role or higher",
+                    }))
+                    continue
+                if msg_type == "chat_message":
                     user_text = msg.get("content", "")
                     chat_id = msg.get("chat_id", "dashboard")
 

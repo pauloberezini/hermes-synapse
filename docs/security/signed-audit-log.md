@@ -11,7 +11,7 @@ Hash-only zip export (`scripts/verify_decision_log.py --pin`) is unchanged.
 
 ## How it works
 
-1. **Installation key.** On first start the process generates an Ed25519 keypair if `HERMES_AUDIT_KEY_PATH` (default `backend/data/audit_ed25519.key`) is missing. The private key is written at mode `0600`. A UUID installation id sits next to it in `*.key.id`. Compose already mounts `backend_data` on `/app/backend/data`.
+1. **Installation key.** On first start the process generates an Ed25519 keypair if `HERMES_AUDIT_KEY_PATH` (default `backend/data/audit_ed25519.key`) is missing. An admin can also create it with `POST /api/governance/audit/key`. `GET /api/governance/audit/key` is read-only: if the key is missing it returns 404 and does not create one. The private key is written at mode `0600`. A UUID installation id sits next to it in `*.key.id`. Compose already mounts `backend_data` on `/app/backend/data`.
 2. **Fingerprint.** `sha256(raw 32-byte public key)` as hex. Logged once at start: `audit signing key fingerprint=… installation_id=…`.
 3. **Checkpoints.** Every `HERMES_AUDIT_CHECKPOINT_EVERY` rows (default 100), and always on signed export, the process signs canonical JSON of `{seq, head_hash, timestamp, installation_id}` and stores the row. Inserts are idempotent (`INSERT OR IGNORE` / `ON CONFLICT DO NOTHING`).
 4. **Export.** `GET /api/governance/decisions/export.signed.json` returns JSON with `version`, `records`, `checkpoints`, `public_key`, `pubkey_fingerprint`, `installation_id`. The offline checker also accepts JSONL (`type=header|record|checkpoint`).
@@ -72,7 +72,7 @@ Env: `HERMES_AUDIT_KEY_PATH`, `HERMES_AUDIT_CHECKPOINT_EVERY` (default 100), `HE
 
 ## Fail closed
 
-`HERMES_REQUIRE_SIGNING` is **off** unless you set `true` / `1` / `yes`. Off is today's behaviour: missing key is created on first use, and a load failure is a warning, not a crash.
+`HERMES_REQUIRE_SIGNING` is **off** unless you set `true` / `1` / `yes`. Off is today's behaviour: missing key is created at startup (or by admin `POST /api/governance/audit/key`), and a load failure is a warning, not a crash. GET routes that read the key do not create it.
 
 Turn it on only after a successful boot has written `audit_ed25519.key` on `backend_data` and you have pinned `pubkey_fingerprint` off-host. Then:
 

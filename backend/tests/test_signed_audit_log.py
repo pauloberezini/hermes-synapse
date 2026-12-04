@@ -151,7 +151,9 @@ def test_audit_key_endpoint_requires_auth_and_is_readonly() -> None:
     assert len(body["pubkey_fingerprint"]) == 64
     assert body["public_key"]
     assert body["installation_id"]
-    assert client.post("/api/governance/audit/key").status_code == 405
+    created = client.post("/api/governance/audit/key")
+    assert created.status_code == 200
+    assert created.json()["pubkey_fingerprint"] == body["pubkey_fingerprint"]
 
 
 def test_checkpoint_every_n_and_export_signs_head(monkeypatch) -> None:

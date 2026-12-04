@@ -6,6 +6,21 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Role-aware websocket messages; GET routes made side-effect free
+- WebSocket `/api/ws` checks roles per client message type. `chat_message` (agent run, history, file context) requires operator or higher. Viewers keep a read-only socket (init, events, status). Denied messages return a structured `error` / `forbidden` event and do not run the agent or write history.
+- `GET /api/governance/audit/key` no longer creates the signing key. Missing key returns 404. Key creation stays on startup or `POST /api/governance/audit/key` (admin).
+- `GET /api/uploads` returns an empty list when the directory is missing and does not create it.
+- `GET /api/models` already uses a 1-hour in-process cache; left unchanged.
+
+### 🔐 Sign-in
+- Fixed: an incorrect sign-in code no longer triggers repeated verification attempts.
+
+### 🛡️ Approvals
+- Approvals are now strictly single-use.
+
+### 🛡️ Targeted role checks on remaining write endpoints
+- Remaining state-changing HTTP routes call the existing role check before any write. Admin covers config, settings, mesh, marketplace, subagents/presets, and activity-log purge. Editor covers timers/reminders, tasks, RSS, budget, skill distill, market alerts, history writes, and PDF parse. Auth login/logout, the gateway hook token, and the Stripe webhook stay on their own auth.
+
 ### ⏰ Timers
 - Pause/resume keeps cron and interval triggers (next fire from the trigger). One-shot and alarm jobs still shift by remaining time: pausing an alarm delays it by the pause duration.
 

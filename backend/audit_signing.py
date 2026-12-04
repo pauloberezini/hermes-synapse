@@ -95,6 +95,29 @@ def enforce_install_key() -> None:
         logger.warning("audit signing key init failed: %s", exc)
 
 
+def load_install_key() -> InstallKey | None:
+    """Load an existing installation key. Never create one.
+
+    When ``HERMES_REQUIRE_SIGNING`` is on, a missing or invalid key raises
+    ``SigningUnavailable``. Otherwise a missing file returns ``None``.
+    """
+    global _cached
+    if require_signing():
+        key = _load_required()
+        _cached = key
+        _log_fingerprint_once(key)
+        return key
+    if _cached is not None:
+        return _cached
+    path = key_path()
+    if not path.exists():
+        return None
+    key = _load(path)
+    _cached = key
+    _log_fingerprint_once(key)
+    return key
+
+
 def ensure_install_key() -> InstallKey:
     """Load or create the installation key. Logs fingerprint once per process.
 
