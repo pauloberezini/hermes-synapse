@@ -1,8 +1,8 @@
 {
   "package": "hermes-evidence-sample",
-  "build_time_utc": "2026-12-04T11:17:57.597691+00:00",
+  "build_time_utc": "2026-12-04T14:09:08.788797+00:00",
   "main_commit": "26f5ad41ee8ec08332174fc63063e52dc39255ff",
-  "demo_commit": "a35d18a3aa02096d1d65f989681cfad9570a91ef",
+  "demo_commit": "8de262ddf18d080babe0dfe2eba2782b7c758259",
   "generator": "scripts/demo_evidence.py",
   "data_source": "scripted demo, mocked shell and sandbox",
   "python": "3.12.3",
@@ -32,7 +32,7 @@
       "size": 1640
     },
     "config/config-snapshot.json": {
-      "sha256": "1e787eb93aae84b5f5c0ebd349a65412bb8a3049ec78c9e57daca55b9fb47410",
+      "sha256": "c9af98cae2e3c0ae82fbf992160dda56976c01d0627a37313ddf7a99014c0184",
       "size": 1304
     },
     "decision-log.tampered.zip": {
@@ -56,8 +56,8 @@
       "size": 65
     },
     "runbook/pilot-runbook-excerpt.md": {
-      "sha256": "41e40d76a0ee86b2ad56e24df3eb902f5c033081eaf5cf85dd0b8c9ed7c32cf9",
-      "size": 4234
+      "sha256": "2090b85982f1f15faaccbfa5a4659740a2cd12aadc8b4e14b7f53ae8664a7ba8",
+      "size": 4233
     },
     "screenshots/01-pending-approval.png": {
       "sha256": "0e16e86c9134aea614b479e091baf4b0d9bc42377e31813bd4959e93cdf6f2d5",
