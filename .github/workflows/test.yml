@@ -13,6 +13,20 @@ jobs:
     defaults:
       run:
         working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: hermes
+          POSTGRES_PASSWORD: hermes
+          POSTGRES_DB: hermes_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hermes -d hermes_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout Code
@@ -29,7 +43,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --dev --group postgres
 
       - name: Run Backend Tests
         run: uv run pytest
@@ -39,6 +53,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: "mock-bot-token"
           TELEGRAM_CHAT_ID: "123456789"
           LLM_MODEL: "google/gemini-2.5-flash"
+          HERMES_TEST_POSTGRES_URL: postgresql://hermes:hermes@127.0.0.1:5432/hermes_test
+          HERMES_REQUIRE_POSTGRES_TESTS: "1"
 
   frontend-test:
     name: Frontend CI

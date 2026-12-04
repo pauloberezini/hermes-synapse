@@ -248,6 +248,7 @@ class ApprovalQueue:
         description: str = "",
         bundle=None,
         session_id: str | None = None,
+        tenant_id: str = "default",
     ) -> int:
         """
         Create a new approval request row. Returns the request ID.
@@ -283,8 +284,9 @@ class ApprovalQueue:
         )
         from backend.decision_log import append as dl_append, locked_chain_tx
 
+        tenant_id = tenant_id or "default"
         with backend.connect() as conn:
-            with locked_chain_tx(conn, "default"):
+            with locked_chain_tx(conn, tenant_id):
                 cur = conn.cursor()
                 if isinstance(backend, PostgresBackend):
                     cur.execute(insert_sql.rstrip(";") + " RETURNING id", params)
@@ -307,6 +309,7 @@ class ApprovalQueue:
                     action_name=action_name,
                     payload=payload,
                     bundle_hash=stored_hash,
+                    tenant_id=tenant_id,
                     auth_method="agent",
                 )
 

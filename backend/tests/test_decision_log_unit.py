@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
+from pathlib import Path
+
 import pytest
 
 from backend import decision_log as dl
 from backend.identity import Principal
+
+_ROOT = Path(__file__).resolve().parents[2]
+_VERIFIER = _ROOT / "scripts" / "verify_decision_log.py"
 
 ADMIN = Principal(subject="alice", roles=("admin",))
 
@@ -75,13 +83,76 @@ def test_concurrent_appends_keep_linear_chain() -> None:
     assert dl.verify().ok
 
 
-def _forked_prev_hashes() -> dict[str, int]:
+def _forked_prev_hashes(tenant_id: str | None = None) -> dict[str, int]:
     from collections import Counter
     from backend.database import _execute
 
-    rows = _execute("SELECT prev_hash FROM approval_decisions")
-    counts = Counter(h for (h,) in rows)
-    return {h: n for h, n in counts.items() if n > 1}
+    if tenant_id is not None:
+        rows = _execute(
+            "SELECT prev_hash FROM approval_decisions WHERE tenant_id = ?",
+            (tenant_id,),
+        )
+        counts = Counter(h for (h,) in rows)
+        return {h: n for h, n in counts.items() if n > 1}
+    rows = _execute("SELECT tenant_id, prev_hash FROM approval_decisions")
+    counts = Counter((t, h) for t, h in rows)
+    return {f"{t}:{h[:12]}": n for (t, h), n in counts.items() if n > 1}
+
+
+def _assert_linear_tenant_chain(tenant_id: str, min_rows: int) -> None:
+    from backend.database import _execute
+
+    rows = _execute(
+        "SELECT seq, prev_hash, entry_hash FROM approval_decisions "
+        "WHERE tenant_id = ? ORDER BY seq",
+        (tenant_id,),
+    )
+    assert len(rows) >= min_rows, f"{tenant_id}: {len(rows)} rows, want >= {min_rows}"
+    seqs = [int(r[0]) for r in rows]
+    assert seqs == sorted(set(seqs)), f"{tenant_id}: seq not unique/increasing {seqs[:8]}..."
+    forks = _forked_prev_hashes(tenant_id)
+    assert forks == {}, f"{tenant_id} forked prev_hash {forks}"
+    result = dl.verify(tenant_id)
+    assert result.ok, f"{tenant_id} verify failed: {result.error} seq={result.first_bad_seq}"
+    assert result.checked == len(rows)
+
+
+def _assert_global_seq_contiguous() -> None:
+    from backend.database import _execute
+
+    rows = _execute("SELECT seq FROM approval_decisions ORDER BY seq")
+    seqs = [int(r[0]) for r in rows]
+    assert seqs, "no decision rows"
+    assert seqs == list(range(seqs[0], seqs[0] + len(seqs))), (
+        f"seq gaps: first={seqs[0]} last={seqs[-1]} count={len(seqs)}"
+    )
+
+
+def _live_postgres_url() -> str:
+    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
+    require = os.environ.get("HERMES_REQUIRE_POSTGRES_TESTS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if url:
+        return url
+    if require:
+        pytest.fail("HERMES_TEST_POSTGRES_URL is required when HERMES_REQUIRE_POSTGRES_TESTS=1")
+    pytest.skip("HERMES_TEST_POSTGRES_URL not set")
+
+
+def _offline_verify(tmp_path: Path, tenant_id: str) -> None:
+    result = dl.verify(tenant_id)
+    blob, name = dl.export_zip(tenant_id)
+    path = tmp_path / name
+    path.write_bytes(blob)
+    verified = subprocess.run(
+        [sys.executable, str(_VERIFIER), str(path), "--pin", result.head_hash],
+        capture_output=True,
+        text=True,
+    )
+    assert verified.returncode == 0, verified.stderr + verified.stdout
 
 
 def test_postgres_chain_uses_transaction_advisory_lock(monkeypatch) -> None:
@@ -169,16 +240,61 @@ def test_parallel_request_approval_keeps_linear_chain() -> None:
     assert result.checked >= n
 
 
-def test_postgres_parallel_appends_keep_linear_chain() -> None:
-    """Same N>=20 fork check on live Postgres when HERMES_TEST_POSTGRES_URL is set."""
-    import os
+def test_two_tenant_parallel_request_approval_keeps_linear_chains() -> None:
+    """Each tenant is its own chain; GENESIS may appear once per tenant."""
+    from backend.governance import ApprovalQueue
 
-    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
-    if not url:
-        pytest.skip("HERMES_TEST_POSTGRES_URL not set")
+    n = 12
+    errors: list[BaseException] = []
 
+    def _one(tenant: str, i: int) -> None:
+        try:
+            ApprovalQueue.request_approval(
+                "agent",
+                "execute_command",
+                {"command": f"echo {tenant}-{i}"},
+                tenant_id=tenant,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    ts = [
+        threading.Thread(target=_one, args=(tenant, i))
+        for tenant in ("alpha", "beta")
+        for i in range(n)
+    ]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors, errors
+    _assert_linear_tenant_chain("alpha", n)
+    _assert_linear_tenant_chain("beta", n)
+    assert _forked_prev_hashes() == {}
+
+
+def test_require_postgres_tests_flag_fails_without_url(monkeypatch) -> None:
+    monkeypatch.setenv("HERMES_REQUIRE_POSTGRES_TESTS", "1")
+    monkeypatch.delenv("HERMES_TEST_POSTGRES_URL", raising=False)
+    with pytest.raises(pytest.fail.Exception, match="HERMES_TEST_POSTGRES_URL"):
+        _live_postgres_url()
+
+
+def test_postgres_parallel_appends_keep_linear_chain(tmp_path, monkeypatch) -> None:
+    """Live Postgres: 3 rounds × 32 concurrent outer-tx appends × 2 tenants."""
+    url = _live_postgres_url()
     from backend import database as db_mod
     from backend.governance import ApprovalQueue
+    from backend.gateway.token import MIN_TOKEN_LEN, PATH
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    monkeypatch.setenv("HERMES_DB_POOL_TIMEOUT_S", "60")
+    monkeypatch.setenv("HERMES_DB_STATEMENT_TIMEOUT_MS", "60000")
+    monkeypatch.setenv("HERMES_DB_CONNECT_TIMEOUT_S", "10")
+    monkeypatch.setattr(dl, "_lock_wait_s", lambda: 30.0)
+    monkeypatch.setattr(db_mod, "POSTGRES_POOL_SIZE", 32)
+    monkeypatch.setattr(db_mod, "POSTGRES_MAX_OVERFLOW", 32)
 
     backend = db_mod.PostgresBackend(url)
     db_mod._set_backend_for_tests(backend)
@@ -186,34 +302,80 @@ def test_postgres_parallel_appends_keep_linear_chain() -> None:
         db_mod.init_db()
         with backend.connect() as conn:
             cur = conn.cursor()
-            for table in ("approval_evidence", "approval_requests", "approval_decisions"):
-                cur.execute(f"DELETE FROM {table}")
+            cur.execute(
+                "TRUNCATE TABLE approval_evidence, approval_requests, "
+                "approval_decisions RESTART IDENTITY CASCADE"
+            )
             conn.commit()
 
-        n = 24
+        rounds, n = 3, 32
         errors: list[BaseException] = []
 
-        def _one(i: int) -> None:
+        def _one(tenant: str, round_i: int, i: int) -> None:
             try:
                 ApprovalQueue.request_approval(
                     "agent",
                     "execute_command",
-                    {"command": f"echo pg-{i}"},
+                    {"command": f"echo {tenant}-r{round_i}-{i}"},
+                    tenant_id=tenant,
                 )
             except BaseException as exc:
                 errors.append(exc)
 
-        ts = [threading.Thread(target=_one, args=(i,)) for i in range(n)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-        assert not errors, errors
-        forks = _forked_prev_hashes()
-        assert forks == {}, f"forked prev_hash count={len(forks)} {forks}"
-        result = dl.verify()
-        assert result.ok, f"verify failed: {result.error} seq={result.first_bad_seq}"
-        assert result.checked >= n
+        for round_i in range(rounds):
+            ts = [
+                threading.Thread(target=_one, args=(tenant, round_i, i))
+                for tenant in ("alpha", "beta")
+                for i in range(n)
+            ]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            assert not errors, errors[:3]
+
+        per_tenant = rounds * n
+        _assert_linear_tenant_chain("alpha", per_tenant)
+        _assert_linear_tenant_chain("beta", per_tenant)
+        _assert_global_seq_contiguous()
+        _offline_verify(tmp_path, "alpha")
+        _offline_verify(tmp_path, "beta")
+
+        canary = "GATEWAY_TOKEN_CANARY_VALUE_32CHRS_XX"
+        assert len(canary) >= MIN_TOKEN_LEN
+        monkeypatch.setenv("HERMES_GATEWAY_TOKEN", canary)
+        monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
+        client = TestClient(app, headers={"Authorization": f"Bearer {canary}"}, client=("127.0.0.1", 50000))
+        gw_errors: list[str] = []
+
+        def _post(i: int) -> None:
+            try:
+                resp = client.post(
+                    PATH,
+                    json={
+                        "session_id": f"pg_chain_{i}",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": f"echo gw-{i}"},
+                    },
+                )
+                if resp.status_code != 200:
+                    gw_errors.append(f"status {resp.status_code}")
+            except Exception as exc:
+                gw_errors.append(str(exc))
+
+        for burst in range(3):
+            threads = [
+                threading.Thread(target=_post, args=(burst * 10 + i,))
+                for i in range(10)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        assert not gw_errors, gw_errors
+        _assert_linear_tenant_chain("default", 30)
+        _assert_global_seq_contiguous()
+        _offline_verify(tmp_path, "default")
     finally:
         db_mod._set_backend_for_tests(db_mod.SQLiteBackend())
 
