@@ -1,0 +1,112 @@
+# Opt-in / nightly only. Not a merge gate (schedule + workflow_dispatch).
+# The job no-ops when the OPENROUTER_API_KEY repository secret is unset
+# (job-level `if: secrets.*` is not allowed; we gate in the first step).
+name: E2E LLM nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  e2e-llm:
+    name: E2E LLM chat (opt-in)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_PROJECT_NAME: hermes-synapse
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Generate throw-away env (LLM key from repository secret)
+        id: gate
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          LLM_MODEL: ${{ vars.E2E_LLM_MODEL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OPENROUTER_API_KEY}" ]; then
+            echo "OPENROUTER_API_KEY is not set; skipping nightly LLM e2e"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          MODEL="${LLM_MODEL:-openai/gpt-4o-mini}"
+          {
+            echo "LLM_API_BASE=https://openrouter.ai/api/v1"
+            echo "LLM_MODEL=${MODEL}"
+            echo "POSTGRES_USER=hermes"
+            echo "POSTGRES_DB=hermes"
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)"
+            echo "QDRANT_API_KEY=$(openssl rand -hex 32)"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+            echo "HERMES_GATEWAY_TOKEN=$(openssl rand -hex 32)"
+            echo "ALLOW_LOCAL_AUTH_FALLBACK=1"
+            echo "CODE_AGENTS_ENABLED=false"
+            echo "HERMES_REQUIRE_SIGNING=false"
+            echo "TELEGRAM_BOT_TOKEN="
+            echo "TELEGRAM_CHAT_ID="
+            echo "HF_TOKEN="
+            echo "HUGGING_FACE_HUB_TOKEN="
+          } > .env
+          # Append the key without printing it (no set -x).
+          printf 'OPENROUTER_API_KEY=%s\n' "$OPENROUTER_API_KEY" >> .env
+
+      - name: Start stack (gateway override publishes :8000)
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml up -d --build --wait
+          GW_IP=$(docker network inspect hermes-synapse_hermes-net -f '{{(index .IPAM.Config 0).Gateway}}')
+          if [ -z "$GW_IP" ]; then
+            echo "could not resolve compose network gateway" >&2
+            exit 1
+          fi
+          printf 'HERMES_GATEWAY_BIND=%s\n' "$GW_IP" >> .env
+          docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml up -d --force-recreate --wait backend
+
+      - name: Set up Node.js
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install Playwright
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run LLM chat e2e
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: e2e
+        env:
+          CI: "true"
+          HS_LLM: "1"
+          HS_DOCKER: docker
+          HS_STACK_ENV: ${{ github.workspace }}/.env
+          HS_BASE_URL: http://127.0.0.1:9119
+          HS_GATEWAY_URL: http://127.0.0.1:8000/api/gateway/pre-tool
+        run: npm run test:llm
+
+      - name: Upload Playwright traces and screenshots
+        if: failure() && steps.gate.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-llm-report
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+          if-no-files-found: ignore
+
+      - name: Backend logs on failure
+        if: failure() && steps.gate.outputs.skip != 'true'
+        run: docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml logs --no-color --tail 200 backend
+
+      - name: Down
+        if: always() && steps.gate.outputs.skip != 'true'
+        run: docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml down -v

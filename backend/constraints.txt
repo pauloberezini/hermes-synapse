@@ -1,0 +1,18 @@
+# OpenTelemetry 1.45.3 / contrib 0.66b3
+# FastAPI native telemetry calls get_logger() with the 1.45.x positional
+# signature; 1.46.0 made those kwargs keyword-only (TypeError on /api/status).
+opentelemetry-api==1.45.3
+opentelemetry-sdk==1.45.3
+opentelemetry-proto==1.45.3
+opentelemetry-exporter-otlp==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-exporter-otlp-proto-grpc==1.45.3
+opentelemetry-exporter-otlp-proto-common==1.45.3
+opentelemetry-semantic-conventions==0.66b3
+opentelemetry-instrumentation==0.66b3
+opentelemetry-instrumentation-fastapi==0.66b3
+opentelemetry-instrumentation-asgi==0.66b3
+opentelemetry-util-http==0.66b3
+opentelemetry-exporter-otlp-common==0.66b3
+opentelemetry-exporter-http-transport==0.66b3
+opentelemetry-configuration==0.66b3

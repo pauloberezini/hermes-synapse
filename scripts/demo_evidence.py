@@ -94,6 +94,7 @@ KNOWN_LIMITS = """\
 11. The sample is built from a scripted agent with a mocked shell and sandbox.
 12. Open DoD: Postgres + docker-compose run of the gateway hook is not verified.
 13. Open DoD: HERMES_GATEWAY_BIND on macOS is not verified.
+14. Gateway PreToolUse classifier is default-deny: unknown names, letter-case variants, and mcp__* never auto-allow. Empty or control-character names deny. See docs/gateway/.
 """
 RUNBOOK_HEADINGS = (
     "Time to first approval",
@@ -251,6 +252,7 @@ def _read_code_agents_default() -> dict[str, Any]:
 def _config_snapshot() -> dict[str, Any]:
     from backend.governance import _high_risk_names
     from backend.mcp_client import mcp_tool_needs_approval
+    from backend.gateway.classify import SAFE_TOOLS_DEFAULT, SAFE_TOOLS_ENV
 
     code_agents = _read_code_agents_default()
     return {
@@ -271,6 +273,14 @@ def _config_snapshot() -> dict[str, Any]:
         ),
         "mcp_rule_source": "backend.mcp_client.mcp_tool_needs_approval",
         "mcp_rule_doc": (mcp_tool_needs_approval.__doc__ or "").strip().splitlines()[0],
+        "gateway_classifier": {
+            "default_unknown": "approval",
+            "invalid_name": "deny",
+            "mcp_prefix": "approval",
+            "safe_tools_default": sorted(SAFE_TOOLS_DEFAULT),
+            "safe_tools_env": SAFE_TOOLS_ENV,
+            "source": "backend.gateway.classify.classify",
+        },
     }
 
 
@@ -316,7 +326,7 @@ Full list: `limits/known-limits.md`.
 | `negative-control-expected-output.txt` | Checker output and exit code on the tampered copy |
 | `pinned-head-hash.txt` | 64 hex characters, one line, no prefix |
 | `approvals/calls.json` / `.csv` / `.md` | All decision rows: tool, event, who, roles, login method, reason, UTC time, payload SHA-256 |
-| `config/config-snapshot.json` | `HIGH_RISK_TOOLS` from `_high_risk_names()`, MCP rule, `pilot_default` false, commit |
+| `config/config-snapshot.json` | `HIGH_RISK_TOOLS` from `_high_risk_names()`, MCP rule, gateway classifier default-deny, `pilot_default` false, commit |
 | `SUMMARY.md` | One-page compliance summary |
 | `MANIFEST.json` | SHA-256 and size of every file in this pack |
 | `limits/known-limits.md` | Known limits, including open DoD items |

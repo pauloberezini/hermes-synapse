@@ -1,4 +1,4 @@
-Source: docs/pilot-runbook.md @ a35d18a3aa02096d1d65f989681cfad9570a91ef
+Source: docs/pilot-runbook.md @ 59812c63bab3bca8be9560fdf47c2659835bb413
 
 ## Time to first approval
 
@@ -11,7 +11,7 @@ Approve does **not** run the tool. The next identical payload in that session is
 3. Governance Approvals → read CLAIM + SOURCE → Approve with a note.
 4. Send the **same** prompt again. Status becomes `CONSUMED`.
 
-Full walkthrough: [Approvals](./guide/approvals).
+Full walkthrough: [Approvals](/guide/approvals).
 
 This validator had **no LLM key**, so the chat path was not timed. The API path below was.
 

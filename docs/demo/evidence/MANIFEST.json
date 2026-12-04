@@ -1,8 +1,8 @@
 {
   "package": "hermes-evidence-sample",
-  "build_time_utc": "2026-12-04T11:17:57.597691+00:00",
-  "main_commit": "26f5ad41ee8ec08332174fc63063e52dc39255ff",
-  "demo_commit": "a35d18a3aa02096d1d65f989681cfad9570a91ef",
+  "build_time_utc": "2026-12-04T14:54:39.156841+00:00",
+  "main_commit": "59812c63bab3bca8be9560fdf47c2659835bb413",
+  "demo_commit": "59812c63bab3bca8be9560fdf47c2659835bb413",
   "generator": "scripts/demo_evidence.py",
   "data_source": "scripted demo, mocked shell and sandbox",
   "python": "3.12.3",
@@ -32,8 +32,8 @@
       "size": 1640
     },
     "config/config-snapshot.json": {
-      "sha256": "1e787eb93aae84b5f5c0ebd349a65412bb8a3049ec78c9e57daca55b9fb47410",
-      "size": 1304
+      "sha256": "9813d6ed160bb7bb1855d0b4660c6e4dca9f984c14e896cbe0f1c6a46f7f6a6d",
+      "size": 1617
     },
     "decision-log.tampered.zip": {
       "sha256": "fdfecf03d6d283d9a3cda46b8bb9ea08917f6f0567ec53c35e420e3771c2f0b3",
@@ -44,8 +44,8 @@
       "size": 2889
     },
     "limits/known-limits.md": {
-      "sha256": "ec84fdc7dd887a4732dbe4d60dec3ba3830c19c145ce45ca1f3ee0249abbbed9",
-      "size": 1701
+      "sha256": "0f04b51367a732c7b4f4c78608f0634e5e9cd22849425279693d042b0eeaeb69",
+      "size": 1876
     },
     "negative-control-expected-output.txt": {
       "sha256": "07d02c281ff9c42ee6afaa9b2629dfb10284617ad6639b2da1eb91bf729ced21",
@@ -56,8 +56,8 @@
       "size": 65
     },
     "runbook/pilot-runbook-excerpt.md": {
-      "sha256": "41e40d76a0ee86b2ad56e24df3eb902f5c033081eaf5cf85dd0b8c9ed7c32cf9",
-      "size": 4234
+      "sha256": "a406d1b5abcd0d7f71d20f945629df33b06ec435f725f6f4cf56996d7dbed11b",
+      "size": 4233
     },
     "screenshots/01-pending-approval.png": {
       "sha256": "0e16e86c9134aea614b479e091baf4b0d9bc42377e31813bd4959e93cdf6f2d5",

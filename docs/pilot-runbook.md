@@ -165,7 +165,7 @@ Approve does **not** run the tool. The next identical payload in that session is
 3. Governance Approvals → read CLAIM + SOURCE → Approve with a note.
 4. Send the **same** prompt again. Status becomes `CONSUMED`.
 
-Full walkthrough: [Approvals](./guide/approvals).
+Full walkthrough: [Approvals](/guide/approvals).
 
 This validator had **no LLM key**, so the chat path was not timed. The API path below was.
 

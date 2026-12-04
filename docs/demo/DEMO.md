@@ -174,7 +174,7 @@ exit 1. In-DB `verify` on the untouched demo DB is still ok — we tampered the 
 
 ## Recorded run
 
-- Asciinema: [make-demo.cast](./media/make-demo.cast) (`asciinema play docs/demo/media/make-demo.cast`)
+- Asciinema: `docs/demo/media/make-demo.cast` (`asciinema play docs/demo/media/make-demo.cast`)
 - Animated terminal: ![make demo](./media/make-demo.gif)
 
 No OTP, tokens, or API keys in these files. The UI shots are Playwright against a local backend+frontend with a scripted session token; the terminal artifacts are `make demo` itself.
