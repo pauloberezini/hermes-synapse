@@ -1,0 +1,133 @@
+"""Role source: DB over token claims, viewer default, demotion, revoke, fail-closed."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.auth import (
+    ROLE_CACHE_TTL_S,
+    check_rbac_permission,
+    create_session,
+    destroy_session,
+    ensure_user,
+    get_user_roles,
+    reset_in_memory_auth_state,
+)
+from backend.identity import principal_from_token
+from backend.main import app
+
+_UPLOADS_DIR = (Path(__file__).resolve().parents[1] / "data" / "uploads").resolve()
+_JWT_SECRET = "role-source-test-secret"
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sign_jwt(payload: dict, secret: str) -> str:
+    header_b64 = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload_b64 = _b64url(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(
+        secret.encode("utf-8"),
+        f"{header_b64}.{payload_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url(sig)}"
+
+
+def _client(token: str | None = None) -> TestClient:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return TestClient(app, headers=headers)
+
+
+def _post_upload(token: str, filename: str = "probe.csv"):
+    return _client(token).post(
+        "/api/upload",
+        files={"file": (filename, io.BytesIO(b"a,b\n1,2\n"), "text/csv")},
+    )
+
+
+def test_jwt_without_roles_claim_is_viewer_and_write_is_403(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    now = int(time.time())
+    token = _sign_jwt({"sub": "jwt-no-roles", "exp": now + 3600}, _JWT_SECRET)
+    assert get_user_roles(token) == ["viewer"]
+    assert check_rbac_permission(token, "editor") is False
+    assert _post_upload(token).status_code == 403
+
+
+def test_jwt_roles_claim_is_ignored_when_db_says_viewer(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    ensure_user("jwt-claimed-admin", role="viewer", email="claimed@example.test")
+    now = int(time.time())
+    token = _sign_jwt(
+        {"sub": "jwt-claimed-admin", "roles": ["admin"], "exp": now + 3600},
+        _JWT_SECRET,
+    )
+    assert get_user_roles(token) == ["viewer"]
+    assert check_rbac_permission(token, "admin") is False
+
+
+def test_otp_non_owner_is_viewer():
+    ensure_user("owner-otp", role="admin", email="owner@example.test")
+    ensure_user("other-otp", role="viewer", email="other@example.test")
+    token = create_session(subject="other-otp")
+    assert get_user_roles(token) == ["viewer"]
+    assert check_rbac_permission(token, "editor") is False
+    principal = principal_from_token(token)
+    assert principal.subject == "other-otp"
+    assert "admin" not in principal.roles
+
+
+def test_otp_owner_is_admin():
+    token = create_session()
+    assert get_user_roles(token) == ["admin"]
+    assert check_rbac_permission(token, "admin") is True
+    principal = principal_from_token(token)
+    assert principal.subject == "local-admin"
+    assert "admin" in principal.roles
+
+
+def test_db_demotion_applies_within_cache_bound(monkeypatch):
+    ensure_user("demote-me", role="editor", email="demote@example.test")
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    now = int(time.time())
+    token = _sign_jwt({"sub": "demote-me", "exp": now + 3600}, _JWT_SECRET)
+    assert _post_upload(token, "before.csv").status_code == 200
+
+    from backend.database import set_user_role
+
+    set_user_role("demote-me", "viewer")
+    clock = {"t": time.time()}
+    monkeypatch.setattr("backend.auth.time.time", lambda: clock["t"])
+    clock["t"] += ROLE_CACHE_TTL_S + 0.01
+    assert get_user_roles(token) == ["viewer"]
+    assert _post_upload(token, "after.csv").status_code == 403
+
+
+def test_revoked_session_is_denied():
+    token = create_session()
+    destroy_session(token)
+    reset_in_memory_auth_state(token)
+    assert check_rbac_permission(token, "viewer") is False
+    assert _client(token).get("/api/config").status_code == 401
+
+
+def test_role_lookup_fail_closed_when_db_down():
+    token = create_session()
+    assert check_rbac_permission(token, "admin") is True
+    reset_in_memory_auth_state(token)
+    with patch("backend.database.get_user", side_effect=RuntimeError("db down")):
+        assert get_user_roles(token) == []
+        assert check_rbac_permission(token, "viewer") is False
+        assert _post_upload(token).status_code == 403

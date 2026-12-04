@@ -11,6 +11,7 @@ from backend.auth import (
     create_session,
     validate_session,
     decode_jwt_payload,
+    ensure_user,
     get_user_roles,
     check_rbac_permission,
 )
@@ -48,6 +49,7 @@ def test_local_session_admin_roles():
 
 def test_jwt_payload_decoding_and_expiration(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "test-secret")
+    ensure_user("user_123", role="editor", email="user_123@example.test")
     now = int(time.time())
     valid_payload = {"sub": "user_123", "roles": ["editor"], "exp": now + 3600}
     jwt_token = _sign_jwt(valid_payload, "test-secret")

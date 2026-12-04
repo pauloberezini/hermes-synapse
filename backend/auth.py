@@ -1,3 +1,4 @@
+import argparse
 import base64
 import hashlib
 import hmac
@@ -6,7 +7,8 @@ import os
 import time
 import secrets
 import logging
-from typing import Dict, Any, Optional, List
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 logger = logging.getLogger("hermes.auth")
 
@@ -83,21 +85,35 @@ def reset_in_memory_auth_state(token: Optional[str] = None) -> None:
     """
     global current_otp
     current_otp = {}
+    _role_cache.clear()
+    init_authz_provider()
     if token:
         active_sessions._mem.discard(token)
     else:
         active_sessions.clear()
 
 
-def _persist_session(token: str, ttl_seconds: int = SESSION_TTL_SECONDS) -> None:
+def _persist_session(
+    token: str,
+    ttl_seconds: int = SESSION_TTL_SECONDS,
+    subject: str = "local-admin",
+) -> None:
     try:
-        from backend.database import upsert_auth_session
+        from backend.database import get_user, upsert_auth_session
+        ensure_user(subject)
+        if subject == "local-admin":
+            _maybe_promote_otp_owner(subject, None)
         now = int(time.time())
         expires_at = now + int(ttl_seconds)
+        try:
+            row = get_user(subject)
+            role = (row or {}).get("role") or "viewer"
+        except Exception:
+            role = "viewer"
         upsert_auth_session(
             token_sha256=_token_sha256(token),
-            subject="local-admin",
-            roles="admin",
+            subject=subject,
+            roles=role,
             created_at=now,
             expires_at=expires_at,
             last_seen_at=now,
@@ -263,11 +279,18 @@ def verify_otp(code: str) -> bool:
     return verify_otp_status(code) == "ok"
 
 
-def create_session(ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
+def create_session(
+    ttl_seconds: int = SESSION_TTL_SECONDS,
+    *,
+    subject: str = "local-admin",
+    email: Optional[str] = None,
+) -> str:
     """Generates a secure session token and persists its hash."""
+    ensure_user(subject, email=email)
+    _maybe_promote_otp_owner(subject, email)
     token = secrets.token_hex(32)
     active_sessions._mem.add(token)
-    _persist_session(token, ttl_seconds=ttl_seconds)
+    _persist_session(token, ttl_seconds=ttl_seconds, subject=subject)
     logger.info("New session created. Total active sessions: %s", len(active_sessions))
     return token
 
@@ -309,6 +332,31 @@ ROLE_HIERARCHY = {
     "viewer": 10,
 }
 
+ROLE_CACHE_TTL_S = 5.0
+_MIGRATION_FLAG = "rbac_role_source_migrated"
+_role_cache: Dict[str, tuple[float, str]] = {}
+
+ACTION_MIN_ROLE = {
+    "upload": "editor",
+    "documents.write": "editor",
+    "documents.delete": "editor",
+    "obsidian.write": "editor",
+    "approvals.resolve": "admin",
+    "settings.env": "admin",
+    "mcp.servers.write": "admin",
+    "users.role": "admin",
+}
+
+
+@dataclass(frozen=True)
+class AuthDecision:
+    """Allow/deny plus the role the action required and a short reason."""
+
+    allowed: bool
+    required_role: str
+    reason: str
+
+
 def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
@@ -339,38 +387,504 @@ def decode_jwt_payload(token: str) -> Optional[Dict[str, Any]]:
         logger.debug(f"JWT verification failed: {e}")
         return None
 
+
+def mask_email(email: str) -> str:
+    """First character of the local part plus ***@domain. Never the full address."""
+    raw = (email or "").strip()
+    if "@" not in raw:
+        return "(no email)"
+    local, _, domain = raw.partition("@")
+    if not local or not domain:
+        return "(no email)"
+    return f"{local[0]}***@{domain}"
+
+
+def _owner_email_env() -> str:
+    return (os.environ.get("HERMES_OWNER_EMAIL") or "").strip().lower()
+
+
+def _invalidate_role_cache(user_id: str) -> None:
+    _role_cache.pop(user_id, None)
+
+
+def _role_for_subject(user_id: str) -> str:
+    now = time.time()
+    hit = _role_cache.get(user_id)
+    if hit and hit[0] > now:
+        return hit[1]
+    from backend.database import get_user
+    user = get_user(user_id)
+    role = str((user or {}).get("role") or "viewer").lower()
+    if role not in ROLE_HIERARCHY:
+        role = "viewer"
+    _role_cache[user_id] = (now + ROLE_CACHE_TTL_S, role)
+    return role
+
+
 def get_user_roles(token: str) -> List[str]:
+    """Return the caller's roles from the users table (not token claims).
+
+    Live OTP sessions and JWTs re-read the DB on every miss of a <=5s cache.
+    A token with a subject but no user row (and no roles claim) is viewer.
+    DB failures are fail-closed (no roles). Invalid unauthenticated tokens
+    still report viewer, matching prior check_rbac_permission behavior.
     """
-    Extracts assigned RBAC roles from session token or OIDC JWT claims.
-    Falls back to ['admin'] for local single-user sessions.
+    try:
+        row = _fetch_session(token)
+        if row is not None:
+            if not _session_row_live(row):
+                return []
+            return [_role_for_subject(str(row.get("subject") or "local-admin"))]
+        if isinstance(token, str) and token in active_sessions._mem:
+            return [_role_for_subject("local-admin")]
+        claims = decode_jwt_payload(token)
+        if not claims:
+            return ["viewer"]
+        exp = claims.get("exp")
+        if exp is not None and int(time.time()) >= int(exp):
+            return []
+        sub = claims.get("sub")
+        if not sub:
+            return ["viewer"]
+        return [_role_for_subject(str(sub))]
+    except Exception:
+        logger.debug("role lookup failed", exc_info=True)
+        return []
+
+
+def _resource_grant_min_role(user_id: str, action: str, resource: Any) -> Optional[str]:
+    """Extension point for later per-resource grants (orchestrators/flows).
+
+    Return a minimum role for (user, action, resource), or None to fall back
+    to ACTION_MIN_ROLE / the role-name action. Not implemented yet — call sites
+    should already pass `resource` when they have an identity so grants can
+    land here without touching them.
     """
-    if token in active_sessions:
-        return ["admin"]
-    
-    claims = decode_jwt_payload(token)
-    if not claims:
-        return ["viewer"]
-    
-    # Check standard OIDC / Keycloak / Auth0 role claims
-    roles = []
-    if "roles" in claims and isinstance(claims["roles"], list):
-        roles.extend(claims["roles"])
-    if "realm_access" in claims and isinstance(claims["realm_access"], dict):
-        roles.extend(claims["realm_access"].get("roles", []))
-    if "groups" in claims and isinstance(claims["groups"], list):
-        roles.extend(claims["groups"])
-    
-    if not roles and "sub" in claims:
-        roles = ["editor"]
-        
-    return [str(r).lower() for r in roles] or ["viewer"]
+    return None
+
+
+def _user_id_of(user: Any) -> str:
+    if user is None:
+        return ""
+    if hasattr(user, "subject"):
+        return str(user.subject)
+    return ""
+
+
+def _roles_of(user: Any) -> List[str]:
+    if user is None:
+        return []
+    if hasattr(user, "subject"):
+        return [_role_for_subject(str(user.subject))]
+    if isinstance(user, str):
+        return get_user_roles(user)
+    return []
+
+
+AUTHZ_PROVIDER_GROUP = "hermes.authz_providers"
+AUTHZ_PROVIDER_ENV = "HERMES_AUTHZ_PROVIDER"
+
+_authz_provider: Any = None
+
+
+@runtime_checkable
+class AuthorizationProvider(Protocol):
+    """Pluggable allow/deny. Same arguments as ``authorize``."""
+
+    def authorize(self, user: Any, action: str, resource: Any = None) -> Any:
+        """Return True or AuthDecision(allowed=True) to allow; anything else denies."""
+        ...
+
+
+class DefaultAuthorizationProvider:
+    """Built-in role hierarchy: admin 100 > editor 50 > operator 30 > viewer 10."""
+
+    def authorize(self, user: Any, action: str, resource: Any = None) -> AuthDecision:
+        action_key = (action or "").strip()
+        required = ACTION_MIN_ROLE.get(action_key)
+        if required is None and action_key in ROLE_HIERARCHY:
+            required = action_key
+        if not required:
+            return AuthDecision(False, "", f"unknown action {action_key!r}")
+        if resource is not None:
+            granted = _resource_grant_min_role(_user_id_of(user), action_key, resource)
+            if granted in ROLE_HIERARCHY:
+                required = granted
+        try:
+            roles = _roles_of(user)
+        except Exception:
+            return AuthDecision(False, required, "role lookup failed")
+        level = max((ROLE_HIERARCHY.get(r, 0) for r in roles), default=0)
+        need = ROLE_HIERARCHY.get(required, 100)
+        if level >= need:
+            return AuthDecision(True, required, "ok")
+        return AuthDecision(False, required, f"requires {required}")
+
+
+class _FailClosedProvider:
+    def authorize(self, user: Any, action: str, resource: Any = None) -> bool:
+        return False
+
+
+def _required_role_for(action: str) -> str:
+    action_key = (action or "").strip()
+    required = ACTION_MIN_ROLE.get(action_key)
+    if required is None and action_key in ROLE_HIERARCHY:
+        required = action_key
+    return required or ""
+
+
+def _coerce_auth_decision(result: Any, action: str) -> AuthDecision:
+    required = _required_role_for(action)
+    if result is True:
+        return AuthDecision(True, required, "ok")
+    if isinstance(result, AuthDecision) and result.allowed is True:
+        return result
+    if isinstance(result, AuthDecision):
+        return result
+    return AuthDecision(False, required, "denied")
+
+
+def init_authz_provider() -> None:
+    """Load HERMES_AUTHZ_PROVIDER from hermes.authz_providers, or the default.
+
+    A configured name that is missing or fails to import/instantiate is
+    fail-closed: every later authorize() denies. No fallback to default.
+    """
+    global _authz_provider
+    name = (os.environ.get(AUTHZ_PROVIDER_ENV) or "").strip()
+    if not name:
+        _authz_provider = DefaultAuthorizationProvider()
+        return
+    try:
+        from importlib.metadata import entry_points
+
+        selected = entry_points(group=AUTHZ_PROVIDER_GROUP)
+        match = next((ep for ep in selected if getattr(ep, "name", None) == name), None)
+        if match is None:
+            raise LookupError(name)
+        loaded = match.load()
+        provider = loaded() if isinstance(loaded, type) else loaded
+        if not hasattr(provider, "authorize"):
+            raise TypeError("provider has no authorize")
+        _authz_provider = provider
+    except Exception:
+        logger.error(
+            "HERMES_AUTHZ_PROVIDER=%s failed to load; authorize() is fail-closed",
+            name,
+        )
+        _authz_provider = _FailClosedProvider()
+
+
+def _get_authz_provider() -> Any:
+    if _authz_provider is None:
+        init_authz_provider()
+    return _authz_provider
+
+
+def authorize(user: Any, action: str, resource: Any = None) -> AuthDecision:
+    """Single authorization point for RBAC decisions.
+
+    Delegates to the configured AuthorizationProvider (default: built-in
+    role hierarchy). Only an explicit allow (True or AuthDecision.allowed
+    is True) is allow; anything else is deny.
+
+    Parameters:
+        user: A ``Principal``, a session/JWT token string, or None.
+        action: A key in ACTION_MIN_ROLE, or a role name (admin/editor/
+            operator/viewer) so check_rbac_permission can delegate unchanged.
+        resource: Optional target (orchestrator id, flow id, …). Reserved for
+            later per-resource grants; ignored until _resource_grant_min_role
+            is implemented. Pass it from call sites that know the resource so
+            those grants can be added without touching them.
+
+    Returns:
+        AuthDecision with allowed, the minimum role the action required, and
+        a short reason. Unknown actions and DB failures deny (fail-closed).
+    """
+    provider = _get_authz_provider()
+    try:
+        result = provider.authorize(user, action, resource)
+    except Exception as exc:
+        logger.error(
+            "authorization provider raised %s during authorize action=%s",
+            type(exc).__name__,
+            action or "",
+        )
+        return AuthDecision(False, _required_role_for(action), "provider error")
+    return _coerce_auth_decision(result, action)
+
 
 def check_rbac_permission(token: str, required_role: str = "viewer") -> bool:
     """
     Validates if the user holding `token` has at least `required_role` level permissions.
     Role Hierarchy: admin (100) > editor (50) > operator (30) > viewer (10).
+    Thin wrapper around authorize(); signature unchanged for other branches.
     """
-    user_roles = get_user_roles(token)
-    user_max_level = max([ROLE_HIERARCHY.get(r, 10) for r in user_roles], default=10)
-    required_level = ROLE_HIERARCHY.get(required_role.lower(), 10)
-    return user_max_level >= required_level
+    return authorize(token, required_role).allowed
+
+
+def _require_rbac_role(request: Any, role: str, detail: str) -> None:
+    """Thin wrapper for HTTP handlers. Signature matches other open branches."""
+    from fastapi import HTTPException
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not authorize(token, role).allowed:
+        raise HTTPException(status_code=403, detail=detail)
+
+
+def ensure_user(
+    user_id: str,
+    role: Optional[str] = None,
+    email: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a users row if missing. When ``role`` is set, write that role."""
+    from backend.database import get_user, upsert_user
+
+    now = int(time.time())
+    existing = get_user(user_id)
+    if existing is None:
+        upsert_user(
+            user_id,
+            email=(email or "").strip() or None,
+            role=role if role in ROLE_HIERARCHY else "viewer",
+            created_at=now,
+        )
+        _invalidate_role_cache(user_id)
+        row = get_user(user_id)
+        return row or {"id": user_id, "email": email, "role": role or "viewer", "created_at": now}
+    updates: Dict[str, Any] = {}
+    if email and not existing.get("email"):
+        updates["email"] = email.strip()
+    if role in ROLE_HIERARCHY and role != existing.get("role"):
+        updates["role"] = role
+    if updates:
+        upsert_user(
+            user_id,
+            email=updates.get("email", existing.get("email")),
+            role=updates.get("role", existing.get("role")),
+            created_at=int(existing.get("created_at") or now),
+        )
+        _invalidate_role_cache(user_id)
+        existing = get_user(user_id) or existing
+    return existing
+
+
+def _maybe_promote_otp_owner(subject: str, email: Optional[str]) -> None:
+    """First OTP identity becomes admin when no owner email is configured."""
+    if _owner_email_env():
+        return
+    from backend.database import list_users, set_user_role as db_set_user_role
+
+    users = list_users()
+    if any(u.get("role") == "admin" for u in users):
+        return
+    db_set_user_role(subject, "admin")
+    _invalidate_role_cache(subject)
+
+
+def _cli_operator() -> str:
+    try:
+        import getpass
+        return getpass.getuser() or ""
+    except Exception:
+        return ""
+
+
+def _actor_label(actor: str) -> str:
+    if actor == "cli":
+        op = _cli_operator()
+        return f"cli:{op}" if op else "cli"
+    return actor
+
+
+def _migration_already_logged(user_id: str, old_role: str, new_role: str) -> bool:
+    from backend.database import _execute
+
+    needle = f"user={user_id} {old_role}->{new_role}"
+    rows = _execute(
+        "SELECT reason FROM approval_decisions WHERE event = ? AND action_name = ?",
+        ("ROLE_CHANGED", "rbac.migrate"),
+    )
+    return any(needle in str(r[0] or "") for r in rows)
+
+
+def _audit_role_change(
+    actor: str,
+    target_id: str,
+    old_role: str,
+    new_role: str,
+    *,
+    denied: bool = False,
+    migration: bool = False,
+    owner_selection: Optional[str] = None,
+) -> None:
+    from backend.decision_log import append as dl_append
+
+    event = "ROLE_CHANGE_DENIED" if denied else "ROLE_CHANGED"
+    action_name = "rbac.migrate" if migration else "rbac.set_role"
+    payload: Dict[str, Any] = {
+        "user_id": target_id,
+        "old_role": old_role,
+        "new_role": new_role,
+    }
+    if migration:
+        payload["reason"] = "migration"
+        if owner_selection:
+            payload["owner_selection"] = owner_selection
+        reason = f"migration user={target_id} {old_role}->{new_role} via={owner_selection or 'earliest_user'}"
+    elif denied:
+        reason = f"denied user={target_id} {old_role}->{new_role}"
+    else:
+        reason = f"user={target_id} {old_role}->{new_role}"
+    dl_append(
+        event,
+        request_id=0,
+        actor=_actor_label(actor),
+        action_name=action_name,
+        payload=payload,
+        bundle_hash=None,
+        reason=reason,
+        auth_method="system" if actor == "system" else "otp",
+        actor_roles=["admin"] if not denied else [],
+    )
+
+
+def set_role(user_id: str, new_role: str, actor: str = "cli") -> Dict[str, Any]:
+    """Set a user's role and append a ROLE_CHANGED audit event."""
+    if new_role not in ROLE_HIERARCHY:
+        raise ValueError(f"invalid role {new_role!r}")
+    from backend.database import get_user, set_user_role as db_set_user_role
+
+    row = get_user(user_id) or ensure_user(user_id)
+    old = str(row.get("role") or "viewer")
+    db_set_user_role(user_id, new_role)
+    _invalidate_role_cache(user_id)
+    _audit_role_change(actor, user_id, old, new_role, denied=False)
+    updated = get_user(user_id) or {**row, "role": new_role}
+    return updated
+
+
+def record_denied_role_change(actor: str, user_id: str, new_role: str) -> None:
+    from backend.database import get_user
+
+    old = "viewer"
+    try:
+        row = get_user(user_id)
+        if row:
+            old = str(row.get("role") or "viewer")
+    except Exception:
+        pass
+    _audit_role_change(actor, user_id, old, new_role, denied=True)
+
+
+def warn_if_owner_unpinned() -> None:
+    """On every startup, warn when owner was chosen by earliest-user fallback."""
+    if _owner_email_env():
+        return
+    from backend.database import list_users
+
+    users = list_users()
+    if not users:
+        return
+    admins = [u for u in users if u.get("role") == "admin"]
+    pool = admins or users
+    owner = min(pool, key=lambda u: (int(u.get("created_at") or 0), str(u.get("id") or "")))
+    logger.warning(
+        "HERMES_OWNER_EMAIL is not set; owner is user_id=%s email=%s. "
+        "Set HERMES_OWNER_EMAIL to pin the instance owner.",
+        owner.get("id"),
+        mask_email(str(owner.get("email") or "")),
+    )
+
+
+def migrate_user_roles() -> None:
+    """Idempotent: users.role default viewer; owner admin; others viewer once.
+
+    Owner is HERMES_OWNER_EMAIL if set, else the earliest-created user.
+    Re-runs do not demote users promoted after the upgrade and do not
+    duplicate migration audit rows. Logs user ids only (no emails).
+    """
+    from backend.database import (
+        ensure_users_schema,
+        get_setting,
+        get_user,
+        get_user_by_email,
+        list_auth_session_subjects,
+        list_users,
+        set_setting,
+        set_user_role as db_set_user_role,
+        upsert_user,
+    )
+
+    ensure_users_schema()
+    now = int(time.time())
+    for subject, created_at in list_auth_session_subjects():
+        if get_user(subject) is None:
+            upsert_user(subject, email=None, role="viewer", created_at=int(created_at or now))
+            logger.info("rbac migrate: created user_id=%s from auth_sessions", subject)
+
+    users = list_users()
+    owner_email = _owner_email_env()
+    method = "env" if owner_email else "earliest_user"
+    owner_id = None
+    if owner_email:
+        found = get_user_by_email(owner_email)
+        if found is None:
+            found = ensure_user(owner_email, role="viewer", email=owner_email)
+        owner_id = found.get("id")
+        method = "env"
+    elif users:
+        owner = min(users, key=lambda u: (int(u.get("created_at") or 0), str(u.get("id") or "")))
+        owner_id = owner.get("id")
+
+    already = get_setting(_MIGRATION_FLAG) == "1"
+    if already:
+        warn_if_owner_unpinned()
+        return
+
+    if owner_id:
+        for user in list_users():
+            uid = str(user.get("id") or "")
+            old = str(user.get("role") or "viewer")
+            new = "admin" if uid == owner_id else "viewer"
+            if old == new:
+                continue
+            db_set_user_role(uid, new)
+            _invalidate_role_cache(uid)
+            logger.info("rbac migrate: user_id=%s %s -> %s", uid, old, new)
+            if not _migration_already_logged(uid, old, new):
+                _audit_role_change(
+                    "system",
+                    uid,
+                    old,
+                    new,
+                    migration=True,
+                    owner_selection=method,
+                )
+        set_setting(_MIGRATION_FLAG, "1")
+    warn_if_owner_unpinned()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m backend.auth")
+    sub = parser.add_subparsers(dest="cmd")
+    p = sub.add_parser("set-role", help="Set a user's RBAC role (local operator).")
+    p.add_argument("user_id")
+    p.add_argument("role", choices=sorted(ROLE_HIERARCHY))
+    args = parser.parse_args(argv)
+    if args.cmd != "set-role":
+        parser.print_help()
+        return 2
+    from backend.database import init_db
+
+    init_db()
+    row = set_role(args.user_id, args.role, actor="cli")
+    print(f"user_id={row.get('id')} role={row.get('role')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

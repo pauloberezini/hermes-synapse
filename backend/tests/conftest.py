@@ -12,6 +12,8 @@ _temp_db_dir = tempfile.mkdtemp(prefix="jarvis_pytest_")
 _temp_db_path = os.path.join(_temp_db_dir, "test_hermes.db")
 
 os.environ["DATABASE_URL"] = ""
+os.environ.pop("HERMES_AUTHZ_PROVIDER", None)
+os.environ.pop("HERMES_OWNER_EMAIL", None)
 os.environ["HERMES_AUDIT_KEY_PATH"] = os.path.join(_temp_db_dir, "audit_ed25519.key")
 
 # Tests run inside the live container inherit prod secrets: never let a test
@@ -65,6 +67,12 @@ def clean_test_database():
 
     db_mod.init_db()
     try:
+        from backend.auth import _role_cache, init_authz_provider
+        _role_cache.clear()
+        init_authz_provider()
+    except Exception:
+        pass
+    try:
         from backend.audit_signing import reset_for_tests
         reset_for_tests()
     except Exception:
@@ -80,7 +88,7 @@ def clean_test_database():
                 cur.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             except Exception:
                 pass
-        for table in ["app_settings", "tasks", "subagent_memory", "session_metadata", "rss_feed_items", "graph_nodes", "graph_edges", "messages", "market_activity", "distilled_skills", "subagents", "approval_evidence", "approval_requests", "approval_decisions", "decision_log_checkpoints", "auth_sessions", "auth_otp"]:
+        for table in ["app_settings", "tasks", "subagent_memory", "session_metadata", "rss_feed_items", "graph_nodes", "graph_edges", "messages", "market_activity", "distilled_skills", "subagents", "approval_evidence", "approval_requests", "approval_decisions", "decision_log_checkpoints", "auth_sessions", "auth_otp", "users"]:
             try:
                 cur.execute(f"DELETE FROM {table}")
             except Exception:
@@ -98,6 +106,11 @@ def clean_test_database():
         except Exception:
             pass
         conn.commit()
+    try:
+        from backend.auth import ensure_user
+        ensure_user("local-admin", role="admin")
+    except Exception:
+        pass
 
     yield
 

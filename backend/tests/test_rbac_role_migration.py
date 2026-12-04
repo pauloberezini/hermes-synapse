@@ -1,0 +1,177 @@
+"""Idempotent role migration from the current main schema, audit, owner warning."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from backend import database as db_mod
+from backend.auth import (
+    migrate_user_roles,
+    mask_email,
+    warn_if_owner_unpinned,
+)
+from backend.decision_log import verify as verify_chain
+
+
+_LEGACY_AUTH_SQL = """
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_sha256 TEXT PRIMARY KEY,
+    subject TEXT NOT NULL DEFAULT 'local-admin',
+    roles TEXT NOT NULL DEFAULT 'admin',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS auth_otp (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    code_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    locked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approval_decisions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    request_id INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    actor_subject TEXT NOT NULL,
+    actor_roles TEXT NOT NULL,
+    auth_method TEXT NOT NULL,
+    action_name TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    bundle_hash TEXT,
+    reason TEXT,
+    occurred_at TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL UNIQUE
+);
+"""
+
+
+def _seed_legacy_sessions(conn: sqlite3.Connection) -> None:
+    now = int(time.time())
+    conn.execute(
+        "INSERT INTO auth_sessions (token_sha256, subject, roles, created_at, expires_at, last_seen_at) "
+        "VALUES (?, ?, 'admin', ?, ?, ?)",
+        ("aa" * 32, "early-user", now - 100, now + 3600, now),
+    )
+    conn.execute(
+        "INSERT INTO auth_sessions (token_sha256, subject, roles, created_at, expires_at, last_seen_at) "
+        "VALUES (?, ?, 'admin', ?, ?, ?)",
+        ("bb" * 32, "late-user", now, now + 3600, now),
+    )
+    conn.commit()
+
+
+def _user_roles() -> dict[str, str]:
+    rows = db_mod._execute("SELECT id, role FROM users")
+    return {r[0]: r[1] for r in rows}
+
+
+def _migration_audit_count() -> int:
+    rows = db_mod._execute(
+        "SELECT COUNT(*) FROM approval_decisions WHERE event = 'ROLE_CHANGED' AND action_name = 'rbac.migrate'"
+    )
+    return int(rows[0][0]) if rows else 0
+
+
+def test_mask_email_never_emits_full_address():
+    assert mask_email("jane@example.com") == "j***@example.com"
+    assert "jane" not in mask_email("jane@example.com")
+    assert mask_email("") == "(no email)"
+    assert "@" not in mask_email("not-an-email") or mask_email("not-an-email") == "(no email)"
+
+
+def test_migration_on_legacy_otp_db_makes_earliest_user_admin(monkeypatch, caplog):
+    monkeypatch.delenv("HERMES_OWNER_EMAIL", raising=False)
+    tmp = tempfile.mkdtemp(prefix="rbac_mig_")
+    path = os.path.join(tmp, "legacy.db")
+    conn = sqlite3.connect(path)
+    conn.executescript(_LEGACY_AUTH_SQL)
+    _seed_legacy_sessions(conn)
+    conn.execute("UPDATE auth_sessions SET subject = 'early-user' WHERE token_sha256 = ?", ("aa" * 32,))
+    # attach emails via a users-less DB: store email in a side table the migrator must not require
+    conn.commit()
+    conn.close()
+
+    db_mod.DB_DIR = tmp
+    db_mod.DB_PATH = path
+    db_mod._set_backend_for_tests(db_mod.SQLiteBackend())
+    db_mod.init_db()
+
+    roles = _user_roles()
+    assert roles["early-user"] == "admin"
+    assert roles["late-user"] == "viewer"
+    assert _migration_audit_count() >= 1
+    result = verify_chain()
+    assert result.ok, result.error
+    # re-run is a no-op for roles and audit
+    before = _migration_audit_count()
+    migrate_user_roles()
+    migrate_user_roles()
+    assert _user_roles() == roles
+    assert _migration_audit_count() == before
+    assert verify_chain().ok
+
+
+def test_hermes_owner_email_override(monkeypatch):
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner@example.test")
+    from backend.auth import ensure_user
+
+    ensure_user("early", role="viewer", email="early@example.test")
+    ensure_user("owner-id", role="viewer", email="owner@example.test")
+    migrate_user_roles()
+    roles = _user_roles()
+    assert roles["owner-id"] == "admin"
+    assert roles["early"] == "viewer"
+    rows = db_mod._execute(
+        "SELECT reason FROM approval_decisions WHERE event = 'ROLE_CHANGED' AND action_name = 'rbac.migrate'"
+    )
+    dumped = " ".join(str(r[0]) for r in rows)
+    assert "owner@example.test" not in dumped
+    assert "via=env" in dumped
+    assert verify_chain().ok
+
+
+def test_unpinned_owner_logs_warning_with_masked_email_every_startup(monkeypatch, caplog):
+    monkeypatch.delenv("HERMES_OWNER_EMAIL", raising=False)
+    from backend.auth import ensure_user
+
+    db_mod._execute("DELETE FROM users")
+    ensure_user("uid-42", role="admin", email="jane@example.com")
+    caplog.set_level(logging.WARNING)
+    warn_if_owner_unpinned()
+    warn_if_owner_unpinned()
+    text = caplog.text
+    assert "HERMES_OWNER_EMAIL" in text
+    assert "uid-42" in text
+    assert "j***@example.com" in text
+    assert "jane@example.com" not in text
+    assert text.count("uid-42") >= 2
+
+
+def test_migration_audit_has_no_emails_and_names_user_ids(monkeypatch):
+    from backend.auth import ensure_user
+
+    monkeypatch.delenv("HERMES_OWNER_EMAIL", raising=False)
+    db_mod._execute("DELETE FROM users")
+    ensure_user("mig-a", role="viewer", email="secret.owner@example.test")
+    migrate_user_roles()
+    rows = db_mod._execute(
+        "SELECT actor_subject, reason, action_name FROM approval_decisions WHERE action_name LIKE 'rbac.%'"
+    )
+    blob = " ".join(str(x) for row in rows for x in row)
+    assert "secret.owner@example.test" not in blob
+    assert "mig-a" in blob
