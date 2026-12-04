@@ -5,8 +5,8 @@ Source: PMM gap list against the Tech lead opening sample (commit ad1305c).
 
 This checkout implements P0 (G1, G2, G3, G4, G5, G6 text + PDF, G7, G11)
 and the requested P1 items (G9 MANIFEST, G12 negative-control exit code,
-G14 synthetic marker). G6 PDF is the PMM-authored `SUMMARY.pdf`, copied
-byte-identical. Product code is unchanged.
+G13 runbook excerpt and screenshots, G14 synthetic marker). G6 PDF is the
+PMM-authored `SUMMARY.pdf`, copied byte-identical. Product code is unchanged.
 
 `origin/main` (2267e46) is the base: demo-stand plus signed-audit-log.
 `CODE_AGENTS_ENABLED` default is false in `.env.example`, `docker-compose.yml`,
@@ -64,8 +64,13 @@ not touch `decision-log.zip` or `decision-log.tampered.zip`. `src/`
   the merge. `config-snapshot.json` records the values read from those files,
   not an intended override.
 
+## P1 G13 (this pass)
+
+- `runbook/pilot-runbook-excerpt.md`: three H2 sections of `docs/pilot-runbook.md` copied verbatim (approval flow, kill switch / `CODE_AGENTS_ENABLED`, audit export/verify), plus a header naming the source file and commit SHA.
+- `screenshots/01-pending-approval.png`, `02-approved-and-rejected.png`, `03-kill-switch-disabled.png`, `04-verify-ok-and-tamper-fail.png` copied from `docs/demo/media/`.
+- Pack README captions label `/var/lib/crm/customers.csv`, `exports.partner.example`, `demo-operator` / `demo-approve` / `demo-reject` as synthetic, and name the UI reviewer as **by alice** / **Approver: alice**.
+
 ## Not in this pass
 
 - G8 control mapping
-- G13 runbook excerpt and screenshots
 - G15–G17 polish except where a P0 item already required a wording change

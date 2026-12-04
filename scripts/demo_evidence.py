@@ -84,7 +84,7 @@ KNOWN_LIMITS = """\
 1. RBAC is not wired. The approve endpoint does not check roles. Any logged-in session can approve. Each decision records the approver's subject and login method, with the roles.
 2. The log is tamper-evident when you pin its head hash. This sample pack does not include signed checkpoints; the zip log carries no signatures.
 3. No SOC 2 or other certification. One maintainer. No named customers.
-4. Approvals cover agents running in Hermes, including their calls to external MCP tools. There is no gateway in front of Claude Code or Cursor, or in front of other MCP clients.
+4. Approvals cover agents running in Hermes, including their calls to external MCP tools. On this branch a PreToolUse hook can also gate Claude Code / Cursor builtins (docs/gateway/). Live check with Claude Code on 7d78419, 2026-12-04, SQLite backend: pre-tool bind to the exact call and args, single-use approval, signed export with tamper cases, fail-closed; 535 passed / 6 skipped.
 5. Code agents are off by default. When switched on, each `execute_code` call waits for an approval tied to the exact tool call and arguments, usable once.
 6. Raw tool arguments remain in `approval_requests.payload` for matching. Evidence and HTTP responses are masked (R2-4).
 7. `bundle_hash` does not cover the description, the links or the excerpts.
@@ -92,7 +92,21 @@ KNOWN_LIMITS = """\
 9. Secret redaction matches known formats and nothing else. There is no policy language and no built-in criteria such as order size.
 10. The log covers gated actions and approval events, not every conversation turn. Seven-year retention and backups are the buyer's job.
 11. The sample is built from a scripted agent with a mocked shell and sandbox.
+12. Open DoD: Postgres + docker-compose run of the gateway hook is not verified.
+13. Open DoD: HERMES_GATEWAY_BIND on macOS is not verified.
 """
+RUNBOOK_HEADINGS = (
+    "Time to first approval",
+    "Enabling code agents (explicit)",
+    "Offline verification of the hash-chained log",
+)
+G13_SCREENSHOTS = (
+    ("01-pending-approval.png", "ui-pending-execute-code.png"),
+    ("02-approved-and-rejected.png", "ui-approved-rejected.png"),
+    ("03-kill-switch-disabled.png", "kill-switch-disabled.png"),
+    ("04-verify-ok-and-tamper-fail.png", "verify-ok-tamper-fail.png"),
+)
+EXCERPT_ALLOWED_NEEDLES = frozenset({"token", "Bearer"})
 
 
 def demo_export_dir() -> Path:
@@ -271,8 +285,10 @@ carries no signatures. In real use the pin is recorded off-host
 inside the same zip is a demonstration.
 
 Every payload, every name and every file in this pack is synthetic
-(`partner.example`, `customers.csv`, `demo-operator`). Nothing came from
-a real install or client.
+(`/var/lib/crm/customers.csv`, `exports.partner.example`, `demo-operator`,
+`demo-approve`, `demo-reject`). Nothing came from a real install or client.
+The Approvals UI shows the reviewer as **by alice** / **Approver: alice**
+(synthetic demo principal, not a real person).
 
 Built from `make demo` (scripted agent, mocked shell and sandbox).
 Times in the lists are UTC (`occurred_at`). The role on each row is
@@ -283,7 +299,7 @@ recorded and not enforced.
 - The approve endpoint checks no role. Any logged-in session can approve, and the log records the subject, the roles and the login method. RBAC is not wired.
 - The log in this sample pack is tamper-evident with a pinned head hash and carries no signatures.
 - No SOC 2 and no named customers.
-- Approvals cover agents running in Hermes, with no gateway in front of other clients.
+- Approvals cover agents running in Hermes. This branch also has a PreToolUse hook for Claude Code / Cursor builtins; see `docs/gateway/`.
 - Code agents are off by default.
 - This sample comes from a scripted agent with a mocked shell and sandbox.
 
@@ -303,7 +319,16 @@ Full list: `limits/known-limits.md`.
 | `config/config-snapshot.json` | `HIGH_RISK_TOOLS` from `_high_risk_names()`, MCP rule, `pilot_default` false, commit |
 | `SUMMARY.md` | One-page compliance summary |
 | `MANIFEST.json` | SHA-256 and size of every file in this pack |
-| `limits/known-limits.md` | Eleven known limits |
+| `limits/known-limits.md` | Known limits, including open DoD items |
+| `runbook/pilot-runbook-excerpt.md` | Three verbatim sections of `docs/pilot-runbook.md` |
+| `screenshots/01-pending-approval.png` | Pending `execute_code` for synthetic session `demo-approve` |
+| `screenshots/02-approved-and-rejected.png` | All tab after approve/reject; UI shows **by alice** / **Approver: alice** |
+| `screenshots/03-kill-switch-disabled.png` | `CODE_AGENTS_ENABLED=false` kill switch |
+| `screenshots/04-verify-ok-and-tamper-fail.png` | Offline verify ok, then tamper FAIL |
+
+## Screenshots (synthetic)
+
+All names, paths and hosts in these frames are synthetic: `/var/lib/crm/customers.csv`, `exports.partner.example`, `demo-operator` / `demo-approve` / `demo-reject`. Alice (`by alice`, `Approver: alice`) is the synthetic reviewer in the demo UI. Nothing came from a real install.
 
 The inner `VERIFY.md` still points at the repository copy of the checker, for comparison.
 
@@ -414,6 +439,40 @@ def _write_manifest(out_dir: Path, files: list[Path]) -> None:
     )
 
 
+def _h2_section(text: str, heading: str) -> str:
+    needle = f"## {heading}\n"
+    start = text.find(needle)
+    if start < 0:
+        raise SystemExit(f"runbook missing section {heading!r}")
+    rest = text[start + len(needle) :]
+    nxt = re.search(r"(?m)^## (?!#)", rest)
+    return text[start:] if nxt is None else text[start : start + len(needle) + nxt.start()]
+
+
+def _write_runbook_excerpt(out_dir: Path) -> None:
+    source = _ROOT / "docs" / "pilot-runbook.md"
+    text = source.read_text(encoding="utf-8")
+    sha = _git("HEAD")
+    chunks = [f"Source: docs/pilot-runbook.md @ {sha}\n\n"]
+    for heading in RUNBOOK_HEADINGS:
+        section = _h2_section(text, heading)
+        chunks.append(section if section.endswith("\n") else section + "\n")
+    dest = out_dir / "runbook"
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "pilot-runbook-excerpt.md").write_text("".join(chunks), encoding="utf-8")
+
+
+def _copy_g13_screenshots(out_dir: Path) -> None:
+    dest = out_dir / "screenshots"
+    dest.mkdir(parents=True, exist_ok=True)
+    media = _ROOT / "docs" / "demo" / "media"
+    for packed_name, media_name in G13_SCREENSHOTS:
+        src = media / media_name
+        if not src.is_file():
+            raise SystemExit(f"missing screenshot source {src}")
+        shutil.copyfile(src, dest / packed_name)
+
+
 def _assert_anonymous(path: Path) -> None:
     if path.suffix.lower() == ".pdf":
         return
@@ -425,6 +484,8 @@ def _assert_anonymous(path: Path) -> None:
         blob = path.read_bytes()
     lowered = blob.lower()
     for needle in BANNED:
+        if path.name == "pilot-runbook-excerpt.md" and needle in EXCERPT_ALLOWED_NEEDLES:
+            continue
         raw = needle.encode()
         if raw in blob or raw.lower() in lowered:
             raise SystemExit(f"{path} contains {needle!r}")
@@ -608,6 +669,8 @@ def assemble(*, export_dir: Path, out_dir: Path) -> Path:
     )
     (out_dir / "limits").mkdir(parents=True, exist_ok=True)
     (out_dir / "limits" / "known-limits.md").write_text(KNOWN_LIMITS, encoding="utf-8")
+    _write_runbook_excerpt(out_dir)
+    _copy_g13_screenshots(out_dir)
     if not (out_dir / "README.md").exists():
         (out_dir / "README.md").write_text(_readme(), encoding="utf-8")
     if not (out_dir / "SUMMARY.md").exists():

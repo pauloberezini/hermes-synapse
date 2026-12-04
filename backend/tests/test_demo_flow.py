@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -220,6 +221,102 @@ def _evidence():
 
 SAMPLE_NAME = "hermes-evidence-sample.zip"
 
+G13_SCREENSHOTS = {
+    "screenshots/01-pending-approval.png": "docs/demo/media/ui-pending-execute-code.png",
+    "screenshots/02-approved-and-rejected.png": "docs/demo/media/ui-approved-rejected.png",
+    "screenshots/03-kill-switch-disabled.png": "docs/demo/media/kill-switch-disabled.png",
+    "screenshots/04-verify-ok-and-tamper-fail.png": "docs/demo/media/verify-ok-tamper-fail.png",
+}
+G13_RUNBOOK_HEADINGS = (
+    "Time to first approval",
+    "Enabling code agents (explicit)",
+    "Offline verification of the hash-chained log",
+)
+A6_BANNED = (
+    "/agent/repos",
+    "/home/ubuntu",
+    "/Users/",
+    "cursor.com/agents",
+    "@gmail.com",
+    "sk-",
+)
+SCREENSHOT_BANNED = (
+    "/agent/repos",
+    "/home/ubuntu",
+    "/workspace",
+    "/Users/",
+    "cursor.com/agents",
+    "@gmail.com",
+)
+
+
+def _h2_section(text: str, heading: str) -> str:
+    needle = f"## {heading}\n"
+    start = text.index(needle)
+    nxt = re.search(r"(?m)^## (?!#)", text[start + len(needle) :])
+    if nxt is None:
+        return text[start:]
+    return text[start : start + len(needle) + nxt.start()]
+
+
+def _assert_g13(out: Path, readme: str) -> None:
+    excerpt_path = out / "runbook" / "pilot-runbook-excerpt.md"
+    assert excerpt_path.is_file(), "missing runbook/pilot-runbook-excerpt.md"
+    excerpt = excerpt_path.read_text(encoding="utf-8")
+    header = excerpt.splitlines()[0]
+    assert "docs/pilot-runbook.md" in header, header
+    sha = re.search(r"\b[0-9a-f]{40}\b", header)
+    assert sha, header
+    source = (_ROOT / "docs" / "pilot-runbook.md").read_text(encoding="utf-8")
+    for heading in G13_RUNBOOK_HEADINGS:
+        section = _h2_section(source, heading)
+        assert section, heading
+        assert section in excerpt, heading
+        assert excerpt.count(section) == 1, heading
+    for rel, media_rel in G13_SCREENSHOTS.items():
+        packed = out / rel
+        media = _ROOT / media_rel
+        assert packed.is_file(), rel
+        assert packed.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", rel
+        assert packed.read_bytes() == media.read_bytes(), rel
+        blob = packed.read_bytes()
+        lowered = blob.lower()
+        for needle in SCREENSHOT_BANNED:
+            raw = needle.encode()
+            assert raw not in blob and raw.lower() not in lowered, f"{rel} contains {needle!r}"
+    for marker in (
+        "/var/lib/crm/customers.csv",
+        "exports.partner.example",
+        "demo-operator",
+        "demo-approve",
+        "demo-reject",
+        "by alice",
+        "Approver:",
+        "synthetic",
+    ):
+        assert marker in readme, marker
+    assert "screenshots/01-pending-approval.png" in readme
+    assert "screenshots/03-kill-switch-disabled.png" in readme
+
+
+def _assert_a6_redaction(out: Path) -> None:
+    for path in sorted(out.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() in {".png", ".gif", ".pdf", ".zip"}:
+            continue
+        if path.name in {SAMPLE_NAME, "SPEC.md"}:
+            continue
+        if path.relative_to(out).parts[0] == "src":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lowered = text.lower()
+        for needle in A6_BANNED:
+            assert needle.lower() not in lowered, f"{path.relative_to(out)} contains {needle!r}"
+        if path.name == "pilot-runbook-excerpt.md":
+            continue
+        assert "bearer " not in lowered, path.name
+
 
 def _assert_evidence_layout(out: Path) -> None:
     import hashlib
@@ -336,6 +433,8 @@ def _assert_evidence_layout(out: Path) -> None:
     )
     assert proc_fail.returncode == 1
     assert "entry_hash mismatch" in (proc_fail.stderr or proc_fail.stdout)
+    _assert_g13(out, readme)
+    _assert_a6_redaction(out)
 
 
 def test_evidence_pack_from_demo_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -349,7 +448,7 @@ def test_evidence_pack_from_demo_export(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 PMM_G6 = {
-    "README.md": "e6a72871aeb786ac5e045fb3545575d9469dbcf1dbb6dde8c084838105fb839d",
+    "README.md": "6afdce409421b8f314dccf96cf408de9465bc8db74ce77257c6ba5c00990ebd2",
     "SUMMARY.md": "cadbbaf70a38ffe91ce2847d2cdbfba9671d5eae3ab9db3ac257d06940c65333",
     "SUMMARY.pdf": "93825d243ee8f1a35fdc9f9e6eb9b52036bea668b28284ed2b1d386f3932781e",
 }
@@ -440,6 +539,26 @@ def test_evidence_default_does_not_rewrite_committed_pack(
         if path.is_file()
     }
     assert before == after
+
+
+def test_live_check_records_dod_known_limits() -> None:
+    live = (_ROOT / "docs" / "gateway" / "live-check.md").read_text(encoding="utf-8")
+    limits = (_ROOT / "docs" / "demo" / "evidence" / "limits" / "known-limits.md").read_text(
+        encoding="utf-8"
+    )
+    generated = _evidence().KNOWN_LIMITS
+    for blob in (live, limits, generated):
+        assert "7d78419" in blob
+        assert "2026-12-04" in blob
+        assert "535 passed" in blob
+        assert "6 skipped" in blob
+        assert "SQLite" in blob
+        assert "Postgres" in blob
+        assert "docker-compose" in blob
+        assert "HERMES_GATEWAY_BIND" in blob
+        assert "macOS" in blob
+    assert "Not verified" in live or "not verified" in live.lower()
+    assert "open DoD" in live or "open DoD" in limits or "Not verified" in limits
 
 
 def test_demo_guide_drops_false_security_claims() -> None:

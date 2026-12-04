@@ -36,6 +36,24 @@ First `docker compose up --build` may exceed 15 minutes if images are cold. The 
 | `HERMES_REQUIRE_SIGNING` | `false` | Do **not** set true on first boot. The Ed25519 key is created on first use. Zip export still works. Signed JSON export (step 23) also works with generate-on-first-use. |
 | `HERMES_AUDIT_KEY_PATH` | `backend/data/audit_ed25519.key` | Compose volume. No extra step. |
 
+## DoD / known limits (2026-12-04)
+
+Live gateway run with real Claude Code on `7d78419` reported **OK** on 2026-12-04.
+
+Verified on that run:
+
+- SQLite backend
+- Pre-tool binding to the exact call and args
+- Single-use approval
+- Ed25519 signed export with tamper cases
+- Fail-closed
+- Tests: 535 passed / 6 skipped
+
+Not verified (open DoD items):
+
+- Postgres + docker-compose run
+- `HERMES_GATEWAY_BIND` on macOS
+
 ---
 
 ## 1. Docker Desktop

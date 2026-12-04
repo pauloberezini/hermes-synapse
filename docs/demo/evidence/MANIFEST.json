@@ -1,15 +1,15 @@
 {
   "package": "hermes-evidence-sample",
-  "build_time_utc": "2026-11-28T21:49:22.864047+00:00",
-  "main_commit": "5a125c6cece5f08861a45890645b9f6cb8d8ff98",
-  "demo_commit": "5a125c6cece5f08861a45890645b9f6cb8d8ff98",
+  "build_time_utc": "2026-12-04T10:55:58.715358+00:00",
+  "main_commit": "26f5ad41ee8ec08332174fc63063e52dc39255ff",
+  "demo_commit": "ce98a677e146dcef5cf425d75f5555929d04baec",
   "generator": "scripts/demo_evidence.py",
   "data_source": "scripted demo, mocked shell and sandbox",
   "python": "3.12.3",
   "files": {
     "README.md": {
-      "sha256": "e6a72871aeb786ac5e045fb3545575d9469dbcf1dbb6dde8c084838105fb839d",
-      "size": 2900
+      "sha256": "6afdce409421b8f314dccf96cf408de9465bc8db74ce77257c6ba5c00990ebd2",
+      "size": 3948
     },
     "SUMMARY.md": {
       "sha256": "cadbbaf70a38ffe91ce2847d2cdbfba9671d5eae3ab9db3ac257d06940c65333",
@@ -32,7 +32,7 @@
       "size": 1640
     },
     "config/config-snapshot.json": {
-      "sha256": "142dd23661ed4eac8f1bdf5b026ed96bf2cf15647131edf295e37003c128d031",
+      "sha256": "2c15e20c72ff2663bc44db2af3f413d0b086a0297a44c2271d2d1290371115af",
       "size": 1304
     },
     "decision-log.tampered.zip": {
@@ -44,8 +44,8 @@
       "size": 2889
     },
     "limits/known-limits.md": {
-      "sha256": "de608470eb85b619d73656f2588383869b426556b19b2013e0559c860056b46b",
-      "size": 1354
+      "sha256": "ec84fdc7dd887a4732dbe4d60dec3ba3830c19c145ce45ca1f3ee0249abbbed9",
+      "size": 1701
     },
     "negative-control-expected-output.txt": {
       "sha256": "07d02c281ff9c42ee6afaa9b2629dfb10284617ad6639b2da1eb91bf729ced21",
@@ -54,6 +54,26 @@
     "pinned-head-hash.txt": {
       "sha256": "0f199f3e58b7720ad50e032a2d6573e10a93d12e6c118958a051fe54d08895d7",
       "size": 65
+    },
+    "runbook/pilot-runbook-excerpt.md": {
+      "sha256": "799bc6f1c8d48be34e5ca1efa0a96a4a9e890b0162fe36a215703f3d11b0bb2e",
+      "size": 4234
+    },
+    "screenshots/01-pending-approval.png": {
+      "sha256": "0e16e86c9134aea614b479e091baf4b0d9bc42377e31813bd4959e93cdf6f2d5",
+      "size": 91480
+    },
+    "screenshots/02-approved-and-rejected.png": {
+      "sha256": "dd23f08c8cad94545ce026772478c3eb3f6ab5e5de42406e42fcb1fbaa2adc20",
+      "size": 95536
+    },
+    "screenshots/03-kill-switch-disabled.png": {
+      "sha256": "34f79eabb602f1469b1646a22b73e73ad8aa4fdf734610e407f03ec31b002d8b",
+      "size": 16301
+    },
+    "screenshots/04-verify-ok-and-tamper-fail.png": {
+      "sha256": "697c70cabb636dcc3734a4e69a1439b775c70fa2aecd5dab58e5dcaab2931e12",
+      "size": 29354
     },
     "verifier/verify_decision_log.py": {
       "sha256": "0602813a0628264e274153442f065d6203c7213611dc8857b84538dcb9e9255b",
