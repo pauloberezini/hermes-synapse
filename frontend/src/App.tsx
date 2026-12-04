@@ -107,6 +107,7 @@ export default function App() {
   const [isConnected, setIsConnected] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(!!getSafeStorageItem('jarvis_auth_token'));
   const [otpCode, setOtpCode] = useState('');
+  const prevOtpLengthRef = useRef(0);
   const [authStatus, setAuthStatus] = useState<'idle' | 'sending' | 'sent' | 'verifying' | 'error' | 'success'>('idle');
   const [authError, setAuthError] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -604,10 +605,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (otpCode.length === 6 && authStatus !== 'verifying') {
+    const reachedSix = otpCode.length === 6 && prevOtpLengthRef.current < 6;
+    prevOtpLengthRef.current = otpCode.length;
+    if (reachedSix) {
       verifyOtpCode(otpCode);
     }
-  }, [otpCode, authStatus]);
+  }, [otpCode]);
 
   // Initialize and maintain WebSocket connection
   useEffect(() => {
