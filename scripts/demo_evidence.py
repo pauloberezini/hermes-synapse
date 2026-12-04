@@ -367,7 +367,7 @@ def _summary(calls: list[dict[str, Any]], ok_text: str) -> str:
         ran = "ran once" if row["event"] == "CONSUMED" else "did not run in this row"
         lines.append(
             f"- Request {row['request_id']}, seq {row['seq']}: `{row['tool']}` "
-            f"**{row['event']}** by `{row['actor_subject']}` "
+            f"{row['event']} by `{row['actor_subject']}` "
             f"(login `{row['auth_method']}`, roles `{row['actor_roles']}`, "
             f"role recorded, not verified) at {row['occurred_at']} UTC. "
             f"Payload SHA-256 `{row['payload_sha256']}`. {ran}."
@@ -397,7 +397,7 @@ def _summary(calls: list[dict[str, Any]], ok_text: str) -> str:
         "",
         "- The approve endpoint checks no role. Any logged-in session can approve; the log records subject, roles and login method. RBAC is not wired.",
         "- The log in this sample pack is tamper-evident with a pinned head hash and carries no signatures.",
-        "- No SOC 2 and no named customers. Approvals cover agents in Hermes; there is no gateway in front of other clients.",
+        "- No SOC 2 and no named customers. Approvals cover agents running in Hermes. This branch also has a PreToolUse hook for Claude Code / Cursor builtins; see `docs/gateway/`. Live check with Claude Code on 7d78419, 2026-12-04, SQLite backend. Open DoD: Postgres + docker-compose run, and HERMES_GATEWAY_BIND on macOS.",
         "- Code agents are off by default.",
         "- This sample comes from a scripted agent with a mocked shell and sandbox.",
         "",

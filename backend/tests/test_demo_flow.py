@@ -318,6 +318,30 @@ def _assert_a6_redaction(out: Path) -> None:
         assert "bearer " not in lowered, path.name
 
 
+README_GATEWAY_HOOK = (
+    "This branch also has a PreToolUse hook for Claude Code / Cursor builtins"
+)
+
+
+def _assert_summary_matches_readme_gateway(summary: str, readme: str) -> None:
+    assert "not legal advice" in summary.lower()
+    assert "does not make you compliant" in summary.lower()
+    assert "no gateway" not in summary.lower(), summary
+    assert README_GATEWAY_HOOK in readme
+    assert README_GATEWAY_HOOK in summary
+    for needle in (
+        "7d78419",
+        "SQLite",
+        "Postgres",
+        "docker-compose",
+        "HERMES_GATEWAY_BIND",
+        "macOS",
+    ):
+        assert needle in summary, needle
+    assert "**" not in summary
+    assert "\u2013" not in summary and "\u2014" not in summary
+
+
 def _assert_evidence_layout(out: Path) -> None:
     import hashlib
     import json
@@ -328,6 +352,7 @@ def _assert_evidence_layout(out: Path) -> None:
     for doc in (readme, summary):
         assert "not legal advice" in doc.lower()
         assert "does not make you compliant" in doc.lower()
+    _assert_summary_matches_readme_gateway(summary, readme)
     limits = (out / "limits" / "known-limits.md").read_text(encoding="utf-8")
     assert limits.count("\n") >= 10
     for needle in (
@@ -449,8 +474,8 @@ def test_evidence_pack_from_demo_export(tmp_path: Path, monkeypatch: pytest.Monk
 
 PMM_G6 = {
     "README.md": "6afdce409421b8f314dccf96cf408de9465bc8db74ce77257c6ba5c00990ebd2",
-    "SUMMARY.md": "cadbbaf70a38ffe91ce2847d2cdbfba9671d5eae3ab9db3ac257d06940c65333",
-    "SUMMARY.pdf": "93825d243ee8f1a35fdc9f9e6eb9b52036bea668b28284ed2b1d386f3932781e",
+    "SUMMARY.md": "80d1b767239b0b52936d0df3eb6592325a03b8594696d15c4a1b030fd22ff244",
+    "SUMMARY.pdf": "bff06ff23c11dccdc3b3d208cac73f456af125fae1866b4e5b6b118ee6e6c843",
 }
 
 
@@ -539,6 +564,25 @@ def test_evidence_default_does_not_rewrite_committed_pack(
         if path.is_file()
     }
     assert before == after
+
+
+def test_summary_has_no_no_gateway_claim_and_matches_readme() -> None:
+    from pypdf import PdfReader
+
+    folder = _ROOT / "docs" / "demo" / "evidence"
+    readme = (folder / "README.md").read_text(encoding="utf-8")
+    summary = (folder / "SUMMARY.md").read_text(encoding="utf-8")
+    _assert_summary_matches_readme_gateway(summary, readme)
+    generated = _evidence()._summary([], "ok checked=0 head=" + "a" * 64)
+    _assert_summary_matches_readme_gateway(generated, readme)
+    reader = PdfReader(folder / "SUMMARY.pdf")
+    assert len(reader.pages) == 1
+    pdf_text = reader.pages[0].extract_text() or ""
+    compact = pdf_text.replace(" ", "").replace("\n", "")
+    assert "no gateway" not in pdf_text.lower(), pdf_text
+    assert "PreToolUse" in compact
+    for needle in ("7d78419", "SQLite", "Postgres", "HERMES_GATEWAY_BIND", "macOS"):
+        assert needle in pdf_text, needle
 
 
 def test_live_check_records_dod_known_limits() -> None:

@@ -1,8 +1,8 @@
 {
   "package": "hermes-evidence-sample",
-  "build_time_utc": "2026-12-04T10:55:58.715358+00:00",
+  "build_time_utc": "2026-12-04T11:17:57.597691+00:00",
   "main_commit": "26f5ad41ee8ec08332174fc63063e52dc39255ff",
-  "demo_commit": "ce98a677e146dcef5cf425d75f5555929d04baec",
+  "demo_commit": "a35d18a3aa02096d1d65f989681cfad9570a91ef",
   "generator": "scripts/demo_evidence.py",
   "data_source": "scripted demo, mocked shell and sandbox",
   "python": "3.12.3",
@@ -12,12 +12,12 @@
       "size": 3948
     },
     "SUMMARY.md": {
-      "sha256": "cadbbaf70a38ffe91ce2847d2cdbfba9671d5eae3ab9db3ac257d06940c65333",
-      "size": 3495
+      "sha256": "80d1b767239b0b52936d0df3eb6592325a03b8594696d15c4a1b030fd22ff244",
+      "size": 3694
     },
     "SUMMARY.pdf": {
-      "sha256": "93825d243ee8f1a35fdc9f9e6eb9b52036bea668b28284ed2b1d386f3932781e",
-      "size": 18229
+      "sha256": "bff06ff23c11dccdc3b3d208cac73f456af125fae1866b4e5b6b118ee6e6c843",
+      "size": 18987
     },
     "approvals/calls.csv": {
       "sha256": "bfedbf775297548f792b1322cabea555ca6045b5b7012c0df906b789ecd4b1d2",
@@ -32,7 +32,7 @@
       "size": 1640
     },
     "config/config-snapshot.json": {
-      "sha256": "2c15e20c72ff2663bc44db2af3f413d0b086a0297a44c2271d2d1290371115af",
+      "sha256": "1e787eb93aae84b5f5c0ebd349a65412bb8a3049ec78c9e57daca55b9fb47410",
       "size": 1304
     },
     "decision-log.tampered.zip": {
@@ -56,7 +56,7 @@
       "size": 65
     },
     "runbook/pilot-runbook-excerpt.md": {
-      "sha256": "799bc6f1c8d48be34e5ca1efa0a96a4a9e890b0162fe36a215703f3d11b0bb2e",
+      "sha256": "41e40d76a0ee86b2ad56e24df3eb902f5c033081eaf5cf85dd0b8c9ed7c32cf9",
       "size": 4234
     },
     "screenshots/01-pending-approval.png": {

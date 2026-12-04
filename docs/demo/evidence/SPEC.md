@@ -5,8 +5,8 @@ Source: PMM gap list against the Tech lead opening sample (commit ad1305c).
 
 This checkout implements P0 (G1, G2, G3, G4, G5, G6 text + PDF, G7, G11)
 and the requested P1 items (G9 MANIFEST, G12 negative-control exit code,
-G13 runbook excerpt and screenshots, G14 synthetic marker). G6 PDF is the
-PMM-authored `SUMMARY.pdf`, copied byte-identical. Product code is unchanged.
+G13 runbook excerpt and screenshots, G14 synthetic marker). G6 PDF is one A4
+page rendered from `SUMMARY.md`. Product code is unchanged.
 
 `origin/main` (2267e46) is the base: demo-stand plus signed-audit-log.
 `CODE_AGENTS_ENABLED` default is false in `.env.example`, `docker-compose.yml`,
