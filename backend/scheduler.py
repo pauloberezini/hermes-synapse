@@ -26,14 +26,14 @@ from typing import Any, Dict, List, Optional
 
 try:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
-    from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+    from apscheduler.jobstores.memory import MemoryJobStore
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.date import DateTrigger
     from apscheduler.triggers.interval import IntervalTrigger
     from apscheduler.events import EVENT_JOB_MISSED
 except ImportError:
     AsyncIOScheduler = None  # type: ignore
-    SQLAlchemyJobStore = None  # type: ignore
+    MemoryJobStore = None  # type: ignore
     CronTrigger = None  # type: ignore
     DateTrigger = None  # type: ignore
     IntervalTrigger = None  # type: ignore
@@ -42,32 +42,11 @@ except ImportError:
 
 logger = logging.getLogger("hermes.scheduler")
 
-from backend.database import DB_PATH
-
-# ─── Scheduler singleton ────────────────────────────────────────────────────────
-if "PYTEST_CURRENT_TEST" in os.environ or not os.environ.get("DATABASE_URL"):
-    _DB_URL = "sqlite:///:memory:"
-else:
-    _DB_URL = os.environ.get(
-        "SCHEDULER_DB_URL",
-        os.environ.get("DATABASE_URL")
-    )
-
-if _DB_URL.startswith("postgres://"):
-    _DB_URL = _DB_URL.replace("postgres://", "postgresql://", 1)
-
-if SQLAlchemyJobStore is not None and AsyncIOScheduler is not None:
-    jobstore_kwargs = {"url": _DB_URL, "tablename": "apscheduler_jobs"}
-    if ":memory:" in _DB_URL:
-        try:
-            from sqlalchemy.pool import StaticPool
-            jobstore_kwargs["engine_options"] = {
-                "poolclass": StaticPool,
-                "connect_args": {"check_same_thread": False},
-            }
-        except Exception:
-            pass
-    _jobstore = SQLAlchemyJobStore(**jobstore_kwargs)
+# Jobs are durable in session_metadata and re-added by restore_state() on boot.
+# SQLAlchemyJobStore.wakeup() ran on the asyncio loop and blocked the whole
+# API when Postgres was paused/stopped (psycopg wait_conn).
+if MemoryJobStore is not None and AsyncIOScheduler is not None:
+    _jobstore = MemoryJobStore()
     scheduler = AsyncIOScheduler(
         jobstores={"default": _jobstore},
         job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 14400},
@@ -1430,6 +1409,7 @@ def restore_state() -> None:
         logger.debug(f"Error auditing scheduler.get_jobs in restore_state: {_je}")
 
     try:
+        import json
         from backend.database import _execute
 
         # 2. Directly purge any zombie event records via private plugin hook
@@ -1592,6 +1572,18 @@ def restore_state() -> None:
                     tz = ZoneInfo("Asia/Jerusalem")
                     now_tz = datetime.now(tz)
                     target_dt = now_tz + timedelta(minutes=5)
+                    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                        try:
+                            parsed = datetime.strptime(str(target_time_str), fmt).replace(tzinfo=tz)
+                            if parsed > now_tz:
+                                target_dt = parsed
+                            else:
+                                target_dt = None
+                            break
+                        except ValueError:
+                            continue
+                    if target_dt is None:
+                        continue
                     job = scheduler.add_job(
                         _job_alarm,
                         trigger=DateTrigger(run_date=target_dt),

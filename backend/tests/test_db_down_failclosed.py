@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 import time
@@ -687,3 +688,41 @@ def test_pause_unpause_then_healthy_burst_no_false_deny(monkeypatch):
         assert false_denies == 0, f"{false_denies}/50 false denies after unpause"
     finally:
         server.should_exit = True
+
+
+@pytest.mark.asyncio
+async def test_event_loop_lag_under_frozen_heartbeat_and_wakeup(monkeypatch):
+    """Frozen DB helpers (heartbeat, scheduler wakeup) must not stall the event loop."""
+    from backend.mesh import AgentMeshRouter, MeshPeerManifest, heartbeat_register
+    from backend.scheduler import scheduler as sched
+
+    def _hang_register(self, peer):
+        time.sleep(1.5)
+        return peer
+
+    monkeypatch.setattr(AgentMeshRouter, "register_peer", _hang_register)
+    router = AgentMeshRouter()
+    peer = MeshPeerManifest(
+        node_id="lag-node",
+        endpoint_url="http://127.0.0.1:9",
+        display_name="lag",
+    )
+
+    lags: list[float] = []
+
+    async def _probe():
+        for _ in range(40):
+            t0 = time.monotonic()
+            await asyncio.sleep(0)
+            lags.append(time.monotonic() - t0)
+            await asyncio.sleep(0.02)
+
+    probe = asyncio.create_task(_probe())
+    hb = asyncio.create_task(heartbeat_register(router, peer, timeout_s=2.0))
+    t0 = time.monotonic()
+    sched._jobstores["default"].get_all_jobs()
+    store_s = time.monotonic() - t0
+    await asyncio.gather(probe, hb)
+    assert store_s < 0.25, f"jobstore lookup blocked the loop for {store_s:.2f}s"
+    assert lags, "loop probe never ran"
+    assert max(lags) < 0.25, f"event loop lag {max(lags):.2f}s"

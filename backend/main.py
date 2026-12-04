@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import asyncio
 from typing import List, Optional, Dict, Any, Literal
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -185,7 +186,7 @@ async def lifespan(app: FastAPI):
     import socket
     
     async def _mesh_heartbeat_task():
-        from backend.mesh import get_mesh_router, MeshPeerManifest
+        from backend.mesh import MeshPeerManifest, get_mesh_router, heartbeat_register
         router = get_mesh_router()
         node_id = f"node-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         endpoint_url = os.environ.get("HERMES_ENDPOINT_URL", f"http://{socket.gethostname()}:8000")
@@ -200,12 +201,7 @@ async def lifespan(app: FastAPI):
         logger.debug(f"Starting Mesh heartbeat for {node_id}")
         try:
             while True:
-                try:
-                    router.register_peer(manifest)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.error(f"Error in mesh heartbeat task: {e}")
+                await heartbeat_register(router, manifest)
                 await asyncio.sleep(60)
         except asyncio.CancelledError:
             logger.debug(f"Mesh heartbeat task cancelled for {node_id}")
@@ -1599,7 +1595,7 @@ async def get_mesh_peers_api(active_only: bool = True):
     """Returns all registered P2P agent nodes in the Hermes Mesh network."""
     from backend.mesh import get_mesh_router
     router = get_mesh_router()
-    peers = router.list_peers(active_only=active_only)
+    peers = await asyncio.to_thread(router.list_peers, active_only)
     return {
         "status": "success",
         "count": len(peers),
@@ -1613,7 +1609,7 @@ async def register_mesh_peer_api(peer_data: Dict[str, Any]):
     from backend.mesh import get_mesh_router, MeshPeerManifest
     router = get_mesh_router()
     manifest = MeshPeerManifest(**peer_data)
-    registered = router.register_peer(manifest)
+    registered = await asyncio.to_thread(router.register_peer, manifest)
     return {
         "status": "success",
         "peer": registered.model_dump() if hasattr(registered, "model_dump") else registered.dict()
@@ -1626,7 +1622,7 @@ async def dispatch_mesh_task_api(task_data: Dict[str, Any]):
     from backend.mesh import get_mesh_router, MeshTaskPayload
     router = get_mesh_router()
     payload = MeshTaskPayload(**task_data)
-    result = router.dispatch_mesh_task(payload)
+    result = await asyncio.to_thread(router.dispatch_mesh_task, payload)
     return result
 
 

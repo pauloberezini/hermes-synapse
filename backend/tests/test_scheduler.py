@@ -319,3 +319,33 @@ async def test_cron_reminder_update_and_restore():
     assert restored["type"] == "cron"
     assert restored["cron_expr"] == "0 10 * * 1-5"
 
+
+def test_restore_state_rebuilds_jobs_from_session_metadata():
+    """MemoryJobStore is empty after restart; restore_state must re-add from session_metadata."""
+    from backend.scheduler import scheduler as sched
+
+    cron_id = scheduler.add_cron_reminder(
+        "Restore Scan", "0 11 * * *", "123", agent_id="jarvis", prompt="Scan"
+    )
+    for job in list(sched.get_jobs()):
+        job.remove()
+    scheduler._timer_meta.clear()
+    assert sched.get_job(cron_id) is None
+    scheduler.restore_state()
+    restored = sched.get_job(cron_id)
+    assert restored is not None
+    assert restored.name == "Restore Scan"
+
+
+def test_scheduler_jobstore_wakeup_is_not_sqlalchemy():
+    """BUG-2b: wakeup must not talk to Postgres on the asyncio loop."""
+    from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+    from backend.scheduler import scheduler as sched
+
+    assert sched is not None
+    store = sched._jobstores["default"]
+    assert not isinstance(store, SQLAlchemyJobStore)
+    t0 = time.monotonic()
+    store.get_all_jobs()
+    assert time.monotonic() - t0 < 0.25
+
