@@ -138,9 +138,19 @@ def _client(token: str | None = None) -> TestClient:
     return TestClient(app, headers=headers)
 
 
+def _iter_routes(routes):
+    # FastAPI >= 0.165.1 wraps include_router as _IncludedRouter; walk original_router.
+    for route in routes:
+        nested = getattr(route, "original_router", None)
+        if nested is not None and hasattr(nested, "routes"):
+            yield from _iter_routes(nested.routes)
+            continue
+        yield route
+
+
 def _mutating_api_routes() -> list[tuple[str, str, Any]]:
     found: list[tuple[str, str, Any]] = []
-    for route in app.routes:
+    for route in _iter_routes(app.routes):
         if not isinstance(route, APIRoute):
             continue
         for method in sorted((route.methods or set()) & _MUTATING):
