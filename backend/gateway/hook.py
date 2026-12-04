@@ -8,6 +8,7 @@ This module runs inside the backend and is reached via
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from typing import Any
@@ -19,6 +20,8 @@ from backend.gateway.decide import (
     settings_from_env,
 )
 from backend.gateway.token import redact_token
+
+logger = logging.getLogger("hermes.gateway")
 
 # Leave headroom under the host hook timeout (example settings use 50s).
 HOOK_WAIT_HEADROOM_S = 5.0
@@ -90,6 +93,13 @@ def _hook_on_timeout() -> str:
     return str(raw).strip()
 
 
+def _log_hook_safe(action_name: str, request_id: int | None, reason: str, extra: dict[str, Any]) -> None:
+    try:
+        _log_hook(action_name, request_id, reason, extra)
+    except Exception as exc:
+        logger.warning("hook decision log failed (%s)", type(exc).__name__)
+
+
 def _log_hook(action_name: str, request_id: int | None, reason: str, extra: dict[str, Any]) -> None:
     from backend.decision_log import append as dl_append
     from backend.governance import ApprovalQueue
@@ -119,7 +129,14 @@ def handle_event(event: dict, *, fmt: str | None = None) -> dict[str, Any]:
     name = tool_name(event)
     if not name:
         reason = "hook: missing tool_name (fail-closed)"
-        _log_hook("unknown", None, reason, {"effect": "deny", "status": "FAIL_CLOSED"})
+        _log_hook_safe("unknown", None, reason, {"effect": "deny", "status": "FAIL_CLOSED"})
+        return out("deny", reason)
+
+    from backend.database import ping_db
+
+    if not ping_db():
+        reason = "hook: database unreachable (fail-closed)"
+        logger.warning(reason)
         return out("deny", reason)
 
     try:
@@ -135,19 +152,20 @@ def handle_event(event: dict, *, fmt: str | None = None) -> dict[str, Any]:
         )
     except Exception as exc:
         reason = f"hook: backend unreachable (fail-closed): {type(exc).__name__}"
-        _log_hook(name, None, reason, {"effect": "deny", "status": "FAIL_CLOSED"})
+        logger.warning(reason)
+        _log_hook_safe(name, None, reason, {"effect": "deny", "status": "FAIL_CLOSED"})
         return out("deny", reason)
 
     if decision.effect == "allow":
         reason = "hermes gateway allow"
-        _log_hook(name, decision.request_id, reason, {"effect": "allow", "status": decision.status or "ALLOW"})
+        _log_hook_safe(name, decision.request_id, reason, {"effect": "allow", "status": decision.status or "ALLOW"})
         return out("allow", reason)
     if decision.effect == "pending":
         reason = decision.error or pending_retry_error(name, decision.request_id)
-        _log_hook(name, decision.request_id, reason, {"effect": "pending", "status": decision.status or "PENDING_APPROVAL"})
+        _log_hook_safe(name, decision.request_id, reason, {"effect": "pending", "status": decision.status or "PENDING_APPROVAL"})
         return out("deny", reason)
     reason = decision.error or f"hermes deny status={decision.status} request_id={decision.request_id}"
-    _log_hook(name, decision.request_id, reason, {"effect": "deny", "status": decision.status or "DENY"})
+    _log_hook_safe(name, decision.request_id, reason, {"effect": "deny", "status": decision.status or "DENY"})
     return out("deny", reason)
 
 
