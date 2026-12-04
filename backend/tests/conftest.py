@@ -73,6 +73,10 @@ def clean_test_database():
     except Exception:
         pass
     try:
+        db_mod.reset_db_guard_for_tests()
+    except Exception:
+        pass
+    try:
         from backend.audit_signing import reset_for_tests
         reset_for_tests()
     except Exception:

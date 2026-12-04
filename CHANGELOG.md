@@ -10,6 +10,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 - Tokens without a roles claim are read-only (viewer). OTP sessions take their role from the users table instead of an implicit admin grant. The instance owner is admin; everyone else starts as viewer. Set `HERMES_OWNER_EMAIL` to pin the owner. Promote others with `python -m backend.auth set-role <user_id> <role>` or `PUT /api/users/{id}/role` (admin). Role changes and the upgrade migration are written to the hash-chained decision log. `authorize()` uses a replaceable provider (`HERMES_AUTHZ_PROVIDER` / `hermes.authz_providers`); the built-in hierarchy is the default.
 - **Upgrade note:** On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Set `HERMES_OWNER_EMAIL` before upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Tokens carrying a roles claim no longer grant that role.
 
+### ⏰ Timers
+- Pause/resume keeps cron and interval triggers (next fire from the trigger). One-shot and alarm jobs still shift by remaining time: pausing an alarm delays it by the pause duration.
+
 ### 🛡️ Gateway classifier default-deny
 - PreToolUse / `classify.py` never auto-allows unknown tools or letter-case variants. Empty names and control characters deny. `mcp__*` and unknowns go to approval (deny if the queue cannot take the call).
 - Explicit allowlist `Read`, `Grep`, `Glob`, `LS` (override with `HERMES_GATEWAY_SAFE_TOOLS`). Risky builtins including `WebFetch`, `WebSearch`, and `Task` stay gated. Approval binding (exact name + args, single use) is unchanged.

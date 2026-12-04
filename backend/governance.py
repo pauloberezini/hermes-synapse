@@ -248,6 +248,7 @@ class ApprovalQueue:
         description: str = "",
         bundle=None,
         session_id: str | None = None,
+        tenant_id: str = "default",
     ) -> int:
         """
         Create a new approval request row. Returns the request ID.
@@ -281,26 +282,26 @@ class ApprovalQueue:
             stored_hash,
             session_id,
         )
+        from backend.decision_log import append as dl_append, locked_chain_tx
+
+        tenant_id = tenant_id or "default"
         with backend.connect() as conn:
-            cur = conn.cursor()
-            if isinstance(backend, PostgresBackend):
-                cur.execute(insert_sql.rstrip(";") + " RETURNING id", params)
-                request_id = cur.fetchone()[0]
-            else:
-                cur.execute(insert_sql, params)
-                request_id = cur.lastrowid
-            if bundle_json is not None and request_id:
-                ev_sql = backend.translate_placeholder(
-                    "INSERT INTO approval_evidence "
-                    "(request_id, bundle_json, bundle_hash, schema_ver, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)"
-                )
-                cur.execute(ev_sql, (request_id, bundle_json, stored_hash, schema_ver, now))
+            with locked_chain_tx(conn, tenant_id):
+                cur = conn.cursor()
+                if isinstance(backend, PostgresBackend):
+                    cur.execute(insert_sql.rstrip(";") + " RETURNING id", params)
+                    request_id = cur.fetchone()[0]
+                else:
+                    cur.execute(insert_sql, params)
+                    request_id = cur.lastrowid
+                if bundle_json is not None and request_id:
+                    ev_sql = backend.translate_placeholder(
+                        "INSERT INTO approval_evidence "
+                        "(request_id, bundle_json, bundle_hash, schema_ver, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)"
+                    )
+                    cur.execute(ev_sql, (request_id, bundle_json, stored_hash, schema_ver, now))
 
-            from backend.decision_log import _tx_conn, append as dl_append
-
-            token = _tx_conn.set(conn)
-            try:
                 dl_append(
                     "REQUESTED",
                     request_id=request_id or 0,
@@ -308,12 +309,11 @@ class ApprovalQueue:
                     action_name=action_name,
                     payload=payload,
                     bundle_hash=stored_hash,
+                    tenant_id=tenant_id,
                     auth_method="agent",
                 )
-            finally:
-                _tx_conn.reset(token)
 
-            conn.commit()
+                conn.commit()
 
         logger.info(
             f"[ApprovalQueue] New request #{request_id}: agent={agent_id} "
@@ -375,38 +375,38 @@ class ApprovalQueue:
             principal = Principal("system", ("admin",))
 
         from backend.database import _get_backend
-        from backend.decision_log import _tx_conn, append as dl_append
+        from backend.decision_log import append as dl_append, locked_chain_tx
 
         now = datetime.now(timezone.utc).isoformat()
         backend = _get_backend()
+        tenant_id = getattr(principal, "tenant_id", None) or "default"
         with backend.connect() as conn:
-            cur = conn.cursor()
-            # Resolve-once rule: only PENDING rows can be resolved
-            check_sql = backend.translate_placeholder(
-                "SELECT status, action_name, payload, bundle_hash FROM approval_requests WHERE id = ?"
-            )
-            cur.execute(check_sql, (request_id,))
-            row = cur.fetchone()
-            if not row or row[0] != ApprovalQueue.STATUS_PENDING:
-                return False
+            with locked_chain_tx(conn, tenant_id):
+                cur = conn.cursor()
+                # Resolve-once rule: only PENDING rows can be resolved
+                check_sql = backend.translate_placeholder(
+                    "SELECT status, action_name, payload, bundle_hash FROM approval_requests WHERE id = ?"
+                )
+                cur.execute(check_sql, (request_id,))
+                row = cur.fetchone()
+                if not row or row[0] != ApprovalQueue.STATUS_PENDING:
+                    return False
 
-            action_name = row[1]
-            raw_payload = row[2]
-            bundle_hash = row[3]
-            try:
-                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
-            except Exception:
-                payload = {}
+                action_name = row[1]
+                raw_payload = row[2]
+                bundle_hash = row[3]
+                try:
+                    payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
+                except Exception:
+                    payload = {}
 
-            sql = backend.translate_placeholder(
-                "UPDATE approval_requests SET status = ?, resolver_note = ?, resolved_at = ? WHERE id = ? AND status = ?"
-            )
-            cur.execute(sql, (decision, resolver_note, now, request_id, ApprovalQueue.STATUS_PENDING))
-            if cur.rowcount <= 0:
-                return False
+                sql = backend.translate_placeholder(
+                    "UPDATE approval_requests SET status = ?, resolver_note = ?, resolved_at = ? WHERE id = ? AND status = ?"
+                )
+                cur.execute(sql, (decision, resolver_note, now, request_id, ApprovalQueue.STATUS_PENDING))
+                if cur.rowcount <= 0:
+                    return False
 
-            token = _tx_conn.set(conn)
-            try:
                 dl_append(
                     decision,
                     request_id=request_id,
@@ -416,10 +416,8 @@ class ApprovalQueue:
                     bundle_hash=bundle_hash,
                     reason=resolver_note,
                 )
-            finally:
-                _tx_conn.reset(token)
 
-            conn.commit()
+                conn.commit()
 
         logger.info(f"[ApprovalQueue] Request #{request_id} → {decision}")
         try:
@@ -648,37 +646,36 @@ class ApprovalQueue:
     def consume(request_id: int) -> None:
         """One approval authorizes one execution."""
         from backend.database import _get_backend
-        from backend.decision_log import _tx_conn, append as dl_append
+        from backend.decision_log import append as dl_append, locked_chain_tx
 
         now = datetime.now(timezone.utc).isoformat()
         backend = _get_backend()
         with backend.connect() as conn:
-            cur = conn.cursor()
-            check_sql = backend.translate_placeholder(
-                "SELECT status, action_name, payload, bundle_hash FROM approval_requests WHERE id = ?"
-            )
-            cur.execute(check_sql, (request_id,))
-            row = cur.fetchone()
-            if not row or row[0] != ApprovalQueue.STATUS_APPROVED:
-                return
+            with locked_chain_tx(conn, "default"):
+                cur = conn.cursor()
+                check_sql = backend.translate_placeholder(
+                    "SELECT status, action_name, payload, bundle_hash FROM approval_requests WHERE id = ?"
+                )
+                cur.execute(check_sql, (request_id,))
+                row = cur.fetchone()
+                if not row or row[0] != ApprovalQueue.STATUS_APPROVED:
+                    return
 
-            action_name = row[1]
-            raw_payload = row[2]
-            bundle_hash = row[3]
-            try:
-                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
-            except Exception:
-                payload = {}
+                action_name = row[1]
+                raw_payload = row[2]
+                bundle_hash = row[3]
+                try:
+                    payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
+                except Exception:
+                    payload = {}
 
-            sql = backend.translate_placeholder(
-                "UPDATE approval_requests SET status = ?, resolved_at = ? WHERE id = ? AND status = ?"
-            )
-            cur.execute(sql, ("CONSUMED", now, request_id, ApprovalQueue.STATUS_APPROVED))
-            if cur.rowcount <= 0:
-                return
+                sql = backend.translate_placeholder(
+                    "UPDATE approval_requests SET status = ?, resolved_at = ? WHERE id = ? AND status = ?"
+                )
+                cur.execute(sql, ("CONSUMED", now, request_id, ApprovalQueue.STATUS_APPROVED))
+                if cur.rowcount <= 0:
+                    return
 
-            token = _tx_conn.set(conn)
-            try:
                 dl_append(
                     "CONSUMED",
                     request_id=request_id,
@@ -688,10 +685,8 @@ class ApprovalQueue:
                     bundle_hash=bundle_hash,
                     auth_method="system",
                 )
-            finally:
-                _tx_conn.reset(token)
 
-            conn.commit()
+                conn.commit()
         try:
             from backend.websocket_manager import broadcast_sync
             broadcast_sync({"type": "approval_update", "id": request_id, "status": "CONSUMED"})

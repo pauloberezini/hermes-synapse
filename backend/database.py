@@ -4,6 +4,7 @@ import sqlite3
 import logging
 import json
 import threading
+import time
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from abc import ABC, abstractmethod
@@ -116,6 +117,56 @@ class SQLiteBackend(DatabaseBackend):
         _init_sqlite_schema()
 
 
+def _env_positive_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    if value < minimum:
+        return default
+    return value
+
+
+def _postgres_connect_args() -> dict:
+    """psycopg/psycopg2 connect_args: fail a down DB in a few seconds, not minutes."""
+    connect_timeout = _env_positive_int("HERMES_DB_CONNECT_TIMEOUT_S", 3)
+    # ponytail: 3s statement_timeout; raise HERMES_DB_STATEMENT_TIMEOUT_MS if exports stall
+    statement_ms = _env_positive_int("HERMES_DB_STATEMENT_TIMEOUT_MS", 3000)
+    return {
+        "connect_timeout": connect_timeout,
+        "options": f"-c statement_timeout={statement_ms}",
+        "keepalives": 1,
+        "keepalives_idle": 1,
+        "keepalives_interval": 1,
+        "keepalives_count": 2,
+        "tcp_user_timeout": connect_timeout * 1000,
+    }
+
+
+POSTGRES_POOL_SIZE = 5
+POSTGRES_MAX_OVERFLOW = 10
+
+
+def postgres_pool_cap() -> int:
+    """SQLAlchemy QueuePool hard cap: pool_size + max_overflow."""
+    return POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW
+
+
+def _postgres_engine_kwargs() -> dict:
+    pool_timeout = _env_positive_int("HERMES_DB_POOL_TIMEOUT_S", 3)
+    return {
+        "pool_pre_ping": True,
+        "pool_size": POSTGRES_POOL_SIZE,
+        "max_overflow": POSTGRES_MAX_OVERFLOW,
+        "pool_timeout": pool_timeout,
+        "pool_recycle": 1800,
+        "connect_args": _postgres_connect_args(),
+    }
+
+
 class PostgresBackend(DatabaseBackend):
     """Optional PostgreSQL backend — activated via DATABASE_URL env var.
 
@@ -141,14 +192,7 @@ class PostgresBackend(DatabaseBackend):
                 pass
 
         try:
-            self._engine = create_engine(
-                url, 
-                pool_pre_ping=True,
-                pool_size=5,
-                max_overflow=10,
-                pool_timeout=30,
-                pool_recycle=1800
-            )
+            self._engine = create_engine(url, **_postgres_engine_kwargs())
         except (ImportError, ModuleNotFoundError) as e:
             raise ImportError(
                 "PostgreSQL backend requires SQLAlchemy and psycopg (or psycopg2).\n"
@@ -262,6 +306,81 @@ def _get_backend() -> DatabaseBackend:
     if _backend is None:
         _backend = _create_backend()
     return _backend
+
+
+_down_until = 0.0
+_guard_generation = 0
+
+
+def db_cooldown_s() -> float:
+    return float(_env_positive_int("HERMES_DB_DOWN_COOLDOWN_S", 3, minimum=1))
+
+
+def invalidate_db_pool() -> None:
+    """Drop pooled sockets without blocking the caller (paused TCP close can hang)."""
+    engine = getattr(_backend, "_engine", None)
+    if engine is None:
+        return
+
+    def _dispose():
+        try:
+            engine.dispose(close=False)
+        except TypeError:
+            try:
+                engine.dispose()
+            except Exception as exc:
+                logger.warning("database pool dispose failed (%s)", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("database pool dispose failed (%s)", type(exc).__name__)
+
+    threading.Thread(target=_dispose, daemon=True, name="hermes-db-dispose").start()
+
+
+def mark_db_down() -> None:
+    """Fail-closed: skip the DB for a short cooldown and drop pooled sockets."""
+    global _down_until, _guard_generation
+    _guard_generation += 1
+    _down_until = time.monotonic() + db_cooldown_s()
+    invalidate_db_pool()
+    try:
+        from backend.db_guard import abandon_hung_db_workers
+        abandon_hung_db_workers()
+    except Exception:
+        pass
+
+
+def db_is_down() -> bool:
+    return time.monotonic() < _down_until
+
+
+def ping_db() -> bool:
+    """Cheap liveness probe. Never raises; False on any connect/query error."""
+    if db_is_down():
+        return False
+    gen = _guard_generation
+    try:
+        backend = _get_backend()
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return True
+    except Exception as exc:
+        logger.warning("database ping failed (%s)", type(exc).__name__)
+        if gen == _guard_generation:
+            mark_db_down()
+        return False
+
+
+def reset_db_guard_for_tests() -> None:
+    global _down_until, _guard_generation
+    _guard_generation += 1
+    _down_until = 0.0
+    try:
+        from backend.db_guard import reset_executors_for_tests
+        reset_executors_for_tests()
+    except Exception:
+        pass
 
 
 def _set_backend_for_tests(backend: Optional[DatabaseBackend]) -> None:
