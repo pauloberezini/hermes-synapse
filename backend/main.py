@@ -1,7 +1,7 @@
 import os
 import sys
 import logging
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Request, Response, Query, HTTPException, Depends
@@ -526,30 +526,68 @@ async def delete_document(doc_id: str):
         raise HTTPException(status_code=500, detail="Failed to delete document from vector store.")
     return {"status": "success", "doc_id": doc_id}
 
+def _safe_upload_basename(original: str | None) -> str:
+    name = (original or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not name or name in {".", ".."} or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return name
+
+
 @app.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)):
+    import errno
     import shutil
-    import os
-    uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "uploads")
-    os.makedirs(uploads_dir, exist_ok=True)
-    file_path = os.path.join(uploads_dir, file.filename)
+    import uuid
+    from pathlib import Path
+
+    uploads_dir = (Path(__file__).resolve().parent / "data" / "uploads").resolve()
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    original_name = _safe_upload_basename(file.filename)
+    suffix = Path(original_name).suffix.lower()
+    if suffix and (len(suffix) > 17 or not suffix[1:].isalnum()):
+        suffix = ""
+    stored_name = f"{uuid.uuid4().hex}{suffix}"
+    dest = (uploads_dir / stored_name).resolve()
+    if not dest.is_relative_to(uploads_dir):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = -1
     try:
-        with open(file_path, "wb") as buffer:
+        fd = os.open(dest, flags, 0o644)
+        with os.fdopen(fd, "wb") as buffer:
+            fd = -1
             shutil.copyfileobj(file.file, buffer)
-        logger.info(f"File uploaded successfully: {file.filename}")
-        
-        # Broadcast upload event over WS so the UI is notified
-        await manager.broadcast({
-            "type": "chat_message",
-            "role": "system",
-            "content": f"⚙️ [Orchestrator] Dataset: Data file '{file.filename}' loaded."
-        })
-        
-        return {"status": "success", "filename": file.filename, "filepath": file_path}
-    except Exception as e:
+    except HTTPException:
+        raise
+    except OSError as e:
+        if fd >= 0:
+            os.close(fd)
+        dest.unlink(missing_ok=True)
+        if e.errno in (errno.EEXIST, errno.ELOOP, errno.EINVAL, errno.ENOENT):
+            raise HTTPException(status_code=400, detail="Invalid filename") from e
         logger.error(f"Error uploading file: {e}")
-        from fastapi import HTTPException
         raise HTTPException(status_code=500, detail=f"Failed to upload file: {str(e)}")
+    except Exception as e:
+        if fd >= 0:
+            os.close(fd)
+        dest.unlink(missing_ok=True)
+        logger.error(f"Error uploading file: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to upload file: {str(e)}")
+
+    logger.info(f"File uploaded successfully: {original_name} -> {stored_name}")
+    await manager.broadcast({
+        "type": "chat_message",
+        "role": "system",
+        "content": f"⚙️ [Orchestrator] Dataset: Data file '{original_name}' loaded."
+    })
+    return {
+        "status": "success",
+        "filename": stored_name,
+        "original_filename": original_name,
+        "filepath": str(dest),
+    }
 
 @app.post("/api/parse-pdf")
 async def parse_pdf(file: UploadFile = File(...)):
@@ -946,7 +984,7 @@ class BudgetUpdateRequest(BaseModel):
     monthly_budget_usd: Optional[float] = None
 
 class ApprovalResolveRequest(BaseModel):
-    decision: str  # "APPROVED" | "REJECTED"
+    decision: Literal["APPROVED", "REJECTED"]
     resolver_note: str = ""
     bundle_hash: Optional[str] = None  # ignored by server
 
