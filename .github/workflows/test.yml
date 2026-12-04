@@ -45,6 +45,31 @@ jobs:
       - name: Install dependencies
         run: uv sync --dev --group postgres
 
+      - name: Check OpenTelemetry constraints
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          test -f backend/constraints.txt
+          grep -qx 'opentelemetry-api==1.45.3' backend/constraints.txt
+          grep -qx 'opentelemetry-sdk==1.45.3' backend/constraints.txt
+          grep -qx 'opentelemetry-instrumentation-fastapi==0.66b3' backend/constraints.txt
+          grep -q 'opentelemetry-api==1.45.3' backend/pyproject.toml
+          grep -F -- '-c /tmp/constraints.txt' backend/Dockerfile
+          grep -F -- '-c /tmp/constraints.txt' backend/Dockerfile.dev
+          grep -qx 'opentelemetry-api==1.45.3' sandbox/requirements.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          pins = {
+              line.strip()
+              for line in Path("backend/constraints.txt").read_text().splitlines()
+              if line.strip() and not line.lstrip().startswith("#")
+          }
+          text = Path("backend/pyproject.toml").read_text()
+          missing = [p for p in sorted(pins) if f'"{p}"' not in text]
+          if missing:
+              raise SystemExit("pyproject.toml missing constraint pins: " + ", ".join(missing))
+          PY
+
       - name: Run Backend Tests
         run: uv run pytest
         env:
@@ -164,6 +189,12 @@ jobs:
           fi
           printf 'HERMES_GATEWAY_BIND=%s\n' "$GW_IP" >> .env
           docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml up -d --force-recreate --wait backend
+
+      - name: Assert OpenTelemetry constraints in image
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml exec -T backend \
+            python3 -c 'import importlib.metadata as m; v=m.version("opentelemetry-api"); assert v=="1.45.3", v; print("opentelemetry-api", v)'
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
