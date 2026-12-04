@@ -9,9 +9,12 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 ### 🛡️ Roles now come from the user record
 - Tokens without a roles claim are read-only (viewer). OTP sessions take their role from the users table instead of an implicit admin grant. The instance owner is admin; everyone else starts as viewer. Set `HERMES_OWNER_EMAIL` to pin the owner. Promote others with `python -m backend.auth set-role <user_id> <role>` or `PUT /api/users/{id}/role` (admin). Role changes and the upgrade migration are written to the hash-chained decision log. `authorize()` uses a replaceable provider (`HERMES_AUTHZ_PROVIDER` / `hermes.authz_providers`); the built-in hierarchy is the default.
 
+### 🛡️ Gateway classifier default-deny
+- PreToolUse / `classify.py` never auto-allows unknown tools or letter-case variants. Empty names and control characters deny. `mcp__*` and unknowns go to approval (deny if the queue cannot take the call).
+- Explicit allowlist `Read`, `Grep`, `Glob`, `LS` (override with `HERMES_GATEWAY_SAFE_TOOLS`). Risky builtins including `WebFetch`, `WebSearch`, and `Task` stay gated. Approval binding (exact name + args, single use) is unchanged.
+
 ### 🧪 CI
 - Playwright e2e smoke job in Hermes CI (`e2e-smoke`, after backend and frontend tests): compose stack with the gateway live-check override, throw-away `.env` (no real secrets), Chromium suite for login/authz and the gateway approval flow. Traces and screenshots upload on failure. Optional nightly LLM chat workflow (`.github/workflows/e2e-llm-nightly.yml`) stays skipped unless the `OPENROUTER_API_KEY` repository secret is set.
-
 
 ### 🛡️ Fail-closed audit signing
 - Opt-in `HERMES_REQUIRE_SIGNING` (default **false**). Unset keeps generate-on-first-use and warn-and-continue.
