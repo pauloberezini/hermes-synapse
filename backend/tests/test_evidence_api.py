@@ -95,6 +95,23 @@ def test_resolve_ignores_client_supplied_hash() -> None:
     assert after_detail["bundle_hash"] != "evil_injected_hash"
 
 
+def test_resolve_maybe_returns_422() -> None:
+    bundle = build_bundle("test_agent", "execute_command", {"cmd": "id"}, None)
+    req_id = ApprovalQueue.request_approval(
+        "test_agent",
+        "execute_command",
+        {"cmd": "id"},
+        bundle=bundle,
+    )
+    client = _client()
+    resp = client.post(
+        f"/api/governance/approvals/{req_id}/resolve",
+        json={"decision": "MAYBE"},
+    )
+    assert resp.status_code == 422
+    assert ApprovalQueue.get_status(req_id) == "PENDING"
+
+
 def test_unauthenticated_get_by_id_401() -> None:
     client = TestClient(app)
     resp = client.get("/api/governance/approvals/1")

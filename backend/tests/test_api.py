@@ -64,18 +64,19 @@ def test_upload_and_list_files():
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "success"
-    assert data["filename"] == file_name
+    stored_name = data["filename"]
+    assert data.get("original_filename", stored_name) == file_name
     
     # Test listing uploads
     response = client.get("/api/uploads")
     assert response.status_code == 200
     uploads = response.json()
-    assert any(u["name"] == file_name for u in uploads)
+    assert any(u["name"] == stored_name for u in uploads)
     
     # Clean up uploaded file
     try:
         uploads_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "uploads")
-        file_path = os.path.join(uploads_dir, file_name)
+        file_path = os.path.join(uploads_dir, stored_name)
         if os.path.exists(file_path):
             os.remove(file_path)
     except Exception:
