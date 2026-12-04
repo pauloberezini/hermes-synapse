@@ -643,8 +643,8 @@ class ApprovalQueue:
         return None
 
     @staticmethod
-    def consume(request_id: int) -> None:
-        """One approval authorizes one execution."""
+    def consume(request_id: int) -> bool:
+        """One approval authorizes one execution. Returns True if this call consumed it."""
         from backend.database import _get_backend
         from backend.decision_log import append as dl_append, locked_chain_tx
 
@@ -653,28 +653,25 @@ class ApprovalQueue:
         with backend.connect() as conn:
             with locked_chain_tx(conn, "default"):
                 cur = conn.cursor()
-                check_sql = backend.translate_placeholder(
-                    "SELECT status, action_name, payload, bundle_hash FROM approval_requests WHERE id = ?"
-                )
-                cur.execute(check_sql, (request_id,))
-                row = cur.fetchone()
-                if not row or row[0] != ApprovalQueue.STATUS_APPROVED:
-                    return
-
-                action_name = row[1]
-                raw_payload = row[2]
-                bundle_hash = row[3]
-                try:
-                    payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
-                except Exception:
-                    payload = {}
-
                 sql = backend.translate_placeholder(
                     "UPDATE approval_requests SET status = ?, resolved_at = ? WHERE id = ? AND status = ?"
                 )
                 cur.execute(sql, ("CONSUMED", now, request_id, ApprovalQueue.STATUS_APPROVED))
-                if cur.rowcount <= 0:
-                    return
+                if cur.rowcount != 1:
+                    return False
+
+                check_sql = backend.translate_placeholder(
+                    "SELECT action_name, payload, bundle_hash FROM approval_requests WHERE id = ?"
+                )
+                cur.execute(check_sql, (request_id,))
+                row = cur.fetchone()
+                action_name = row[0] if row else ""
+                raw_payload = row[1] if row else "{}"
+                bundle_hash = row[2] if row else None
+                try:
+                    payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
+                except Exception:
+                    payload = {}
 
                 dl_append(
                     "CONSUMED",
@@ -692,6 +689,7 @@ class ApprovalQueue:
             broadcast_sync({"type": "approval_update", "id": request_id, "status": "CONSUMED"})
         except Exception:
             pass
+        return True
 
 
 def _payload_key(payload: dict) -> str:
@@ -756,8 +754,8 @@ def gate_tool(agent_id: str, action_name: str, payload: dict) -> Optional[str]:
 
     match = ApprovalQueue.find_latest(agent_id, action_name, payload)
     if match and match["status"] == ApprovalQueue.STATUS_APPROVED:
-        ApprovalQueue.consume(match["id"])
-        return None
+        if ApprovalQueue.consume(match["id"]):
+            return None
     if match and match["status"] == ApprovalQueue.STATUS_PENDING:
         request_id = match["id"]
     elif match and match["status"] == ApprovalQueue.STATUS_REJECTED:
