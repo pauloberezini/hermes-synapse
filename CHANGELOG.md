@@ -6,6 +6,10 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Gateway classifier default-deny
+- PreToolUse / `classify.py` never auto-allows unknown tools or letter-case variants. Empty names and control characters deny. `mcp__*` and unknowns go to approval (deny if the queue cannot take the call).
+- Explicit allowlist `Read`, `Grep`, `Glob`, `LS` (override with `HERMES_GATEWAY_SAFE_TOOLS`). Risky builtins including `WebFetch`, `WebSearch`, and `Task` stay gated. Approval binding (exact name + args, single use) is unchanged.
+
 ### 🛡️ Fail-closed audit signing
 - Opt-in `HERMES_REQUIRE_SIGNING` (default **false**). Unset keeps generate-on-first-use and warn-and-continue.
 - When `true`, the process refuses to start without a signing key (`FATAL:` on stderr, exit 1). If the key later disappears, `export.signed.json` and `/api/governance/audit/key` return 503. The zip export is unchanged. Periodic checkpoints stay best-effort: a signing failure at runtime does not stop the server.

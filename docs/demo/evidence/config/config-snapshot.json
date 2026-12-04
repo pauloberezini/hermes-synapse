@@ -1,5 +1,5 @@
 {
-  "commit": "8de262ddf18d080babe0dfe2eba2782b7c758259",
+  "commit": "59812c63bab3bca8be9560fdf47c2659835bb413",
   "CODE_AGENTS_ENABLED": {
     "pilot_default": false,
     "read_from": {
@@ -42,5 +42,18 @@
   "high_risk_tools_source": "backend.governance._high_risk_names()",
   "mcp_rule": "an MCP tool needs approval unless it is marked readOnlyHint true or destructiveHint false; omitted annotations follow MCP defaults (readOnlyHint false, destructiveHint true)",
   "mcp_rule_source": "backend.mcp_client.mcp_tool_needs_approval",
-  "mcp_rule_doc": "True when an MCP tool is not marked read-only."
+  "mcp_rule_doc": "True when an MCP tool is not marked read-only.",
+  "gateway_classifier": {
+    "default_unknown": "approval",
+    "invalid_name": "deny",
+    "mcp_prefix": "approval",
+    "safe_tools_default": [
+      "Glob",
+      "Grep",
+      "LS",
+      "Read"
+    ],
+    "safe_tools_env": "HERMES_GATEWAY_SAFE_TOOLS",
+    "source": "backend.gateway.classify.classify"
+  }
 }

@@ -11,3 +11,4 @@
 11. The sample is built from a scripted agent with a mocked shell and sandbox.
 12. Open DoD: Postgres + docker-compose run of the gateway hook is not verified.
 13. Open DoD: HERMES_GATEWAY_BIND on macOS is not verified.
+14. Gateway PreToolUse classifier is default-deny: unknown names, letter-case variants, and mcp__* never auto-allow. Empty or control-character names deny. See docs/gateway/.
