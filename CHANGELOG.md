@@ -6,6 +6,12 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Role-aware websocket messages; GET routes made side-effect free
+- WebSocket `/api/ws` checks roles per client message type. `chat_message` (agent run, history, file context) requires operator or higher. Viewers keep a read-only socket (init, events, status). Denied messages return a structured `error` / `forbidden` event and do not run the agent or write history.
+- `GET /api/governance/audit/key` no longer creates the signing key. Missing key returns 404. Key creation stays on startup or `POST /api/governance/audit/key` (admin).
+- `GET /api/uploads` returns an empty list when the directory is missing and does not create it.
+- `GET /api/models` already uses a 1-hour in-process cache; left unchanged.
+
 ### 🔐 Sign-in
 - Fixed: an incorrect sign-in code no longer triggers repeated verification attempts.
 

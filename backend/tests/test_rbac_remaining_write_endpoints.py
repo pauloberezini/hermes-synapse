@@ -48,6 +48,7 @@ GATED_WRITE_ROLES: dict[tuple[str, str], str] = {
     ("DELETE", "/api/documents/{doc_id}"): "editor",
     ("POST", "/api/upload"): "editor",
     ("POST", "/api/governance/approvals/{request_id}/resolve"): "admin",
+    ("POST", "/api/governance/audit/key"): "admin",
     ("POST", "/api/settings/env"): "admin",
     ("POST", "/api/mcp/servers"): "admin",
     ("DELETE", "/api/mcp/servers/{name}"): "admin",

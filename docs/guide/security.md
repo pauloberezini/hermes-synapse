@@ -109,7 +109,8 @@ The zip export is **tamper-evident**, not encrypted. Someone who rewrites the wh
 | `GET /api/governance/decisions` | Paginated log (`before_seq`, `limit`). |
 | `GET /api/governance/decisions/export` and `/export.zip` | Zip of `decisions.jsonl`, `evidence/<id>.json`, `manifest.json`, `VERIFY.md`. |
 | `GET /api/governance/decisions/export.signed.json` | Signed JSON bundle: records, checkpoints, public key. |
-| `GET /api/governance/audit/key` | Installation public key + fingerprint. |
+| `GET /api/governance/audit/key` | Installation public key + fingerprint. Does not create the key. |
+| `POST /api/governance/audit/key` | Create the installation key if missing. Admin only. |
 | `GET /api/governance/approvals` | Summaries; `payload` is masked. |
 | `POST /api/governance/approvals/{id}/resolve` | `APPROVED` or `REJECTED`. A client-supplied `bundle_hash` in the body is ignored. |
 

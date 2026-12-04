@@ -148,4 +148,5 @@ If a row or hash was altered, the script prints `FAIL seq=N reason` to stderr an
 | `/api/governance/decisions/export` | `GET` | Export the audit zip (`decisions.jsonl`, evidence, manifest, `VERIFY.md`) |
 | `/api/governance/decisions/export.zip` | `GET` | Same archive as `/export` |
 | `/api/governance/decisions/export.signed.json` | `GET` | Signed JSON bundle (records + checkpoints + public key). Offline: `python -m hermes_audit_verify`. See [signed audit log](../security/signed-audit-log.md). |
-| `/api/governance/audit/key` | `GET` | Installation public key and fingerprint |
+| `/api/governance/audit/key` | `GET` | Installation public key and fingerprint. Does not create the key (404 if missing). |
+| `/api/governance/audit/key` | `POST` | Create the installation key if missing. Admin only. |
