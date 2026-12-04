@@ -522,3 +522,117 @@ def test_restore_one_shot_past_run_at_within_misfire_grace_is_kept():
     assert defaults.get("misfire_grace_time") == 14400
     assert defaults.get("coalesce") is True
 
+
+async def _wait_fires(fires: dict, n: int, timeout_s: float) -> int:
+    deadline = time.monotonic() + timeout_s
+    while fires["n"] < n and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return fires["n"]
+
+
+async def _with_running_scheduler(body):
+    sched = scheduler.scheduler
+    if sched.running:
+        try:
+            sched.shutdown(wait=False)
+        except Exception:
+            pass
+    sched.start()
+    try:
+        await body(sched)
+    finally:
+        if sched.running:
+            try:
+                sched.shutdown(wait=False)
+            except Exception:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_cron_repeats_after_pause_resume():
+    """Pause/resume must keep CronTrigger so the job fires more than once."""
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.date import DateTrigger
+
+    async def _body(sched):
+        fires = {"n": 0}
+
+        async def _tick(**kwargs):
+            fires["n"] += 1
+
+        cron_id = scheduler.add_cron_reminder("Cron Repeat After Resume", "0 0 * * *", "123")
+        job = sched.get_job(cron_id)
+        job.modify(func=_tick)
+        job.reschedule(trigger=CronTrigger(second="*/1", timezone=sched.timezone))
+        assert scheduler.pause_timer(cron_id) is True
+        fires["n"] = 0
+        assert scheduler.resume_timer(cron_id) is True
+        job = sched.get_job(cron_id)
+        assert job is not None
+        assert not isinstance(job.trigger, DateTrigger)
+        assert isinstance(job.trigger, CronTrigger)
+        assert await _wait_fires(fires, 2, 4.0) >= 2
+        assert sched.get_job(cron_id) is not None
+
+    await _with_running_scheduler(_body)
+
+
+@pytest.mark.asyncio
+async def test_interval_repeats_after_pause_resume():
+    """Pause/resume must keep IntervalTrigger so the job keeps repeating."""
+    from apscheduler.triggers.date import DateTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    async def _body(sched):
+        fires = {"n": 0}
+
+        async def _tick(**kwargs):
+            fires["n"] += 1
+
+        reminder_id = scheduler.add_recurring_reminder(
+            "Interval Repeat After Resume", 1.0, "123"
+        )
+        job = sched.get_job(reminder_id)
+        job.modify(func=_tick)
+        job.reschedule(trigger=IntervalTrigger(seconds=1))
+        assert scheduler.pause_timer(reminder_id) is True
+        fires["n"] = 0
+        assert scheduler.resume_timer(reminder_id) is True
+        job = sched.get_job(reminder_id)
+        assert job is not None
+        assert not isinstance(job.trigger, DateTrigger)
+        assert isinstance(job.trigger, IntervalTrigger)
+        assert await _wait_fires(fires, 2, 4.0) >= 2
+        assert sched.get_job(reminder_id) is not None
+
+    await _with_running_scheduler(_body)
+
+
+@pytest.mark.asyncio
+async def test_one_shot_resume_fires_once_with_remaining():
+    """One-shot/date jobs still shift by remaining time and fire once."""
+    from apscheduler.triggers.date import DateTrigger
+
+    async def _body(sched):
+        fires = {"n": 0}
+
+        async def _tick(**kwargs):
+            fires["n"] += 1
+
+        timer_id = scheduler.add_timer("One Shot Remaining", 3, "123")
+        job = sched.get_job(timer_id)
+        job.modify(func=_tick)
+        assert scheduler.pause_timer(timer_id) is True
+        assert scheduler.resume_timer(timer_id) is True
+        job = sched.get_job(timer_id)
+        assert job is not None
+        assert isinstance(job.trigger, DateTrigger)
+        t0 = time.monotonic()
+        assert await _wait_fires(fires, 1, 6.0) == 1
+        elapsed = time.monotonic() - t0
+        assert 1.0 <= elapsed < 5.5
+        await asyncio.sleep(1.2)
+        assert fires["n"] == 1
+
+    await _with_running_scheduler(_body)
+

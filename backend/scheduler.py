@@ -949,6 +949,31 @@ def _remaining_on_pause(job, info: Optional[Dict], meta: Optional[Dict]) -> Opti
     return max(0, int((run_at - now_tz).total_seconds()))
 
 
+def _is_repeating_timer(job, info: Optional[Dict], meta: Optional[Dict]) -> bool:
+    if job is not None:
+        trigger = getattr(job, "trigger", None)
+        if DateTrigger is not None and isinstance(trigger, DateTrigger):
+            return False
+        if CronTrigger is not None and isinstance(trigger, CronTrigger):
+            return True
+        if IntervalTrigger is not None and isinstance(trigger, IntervalTrigger):
+            return True
+    task_type = (meta or {}).get("type") or (info or {}).get("task_type")
+    return task_type in ("cron", "recurring")
+
+
+def _trigger_next_run(job) -> Optional[datetime]:
+    run_at = _job_run_at(job)
+    if run_at is not None:
+        return run_at
+    trigger = getattr(job, "trigger", None)
+    getter = getattr(trigger, "get_next_fire_time", None)
+    if not callable(getter):
+        return None
+    now_tz = datetime.now(scheduler.timezone)
+    return getter(now_tz, now_tz)
+
+
 def pause_timer(item_id: str) -> bool:
     clean_id = item_id.replace("task_", "") if item_id.startswith("task_") else item_id
     job = scheduler.get_job(clean_id) or scheduler.get_job(item_id)
@@ -1012,17 +1037,21 @@ def resume_timer(item_id: str) -> bool:
     if paused_time_left is None and info:
         paused_time_left = info.get("paused_time_left")
 
+    meta = _timer_meta.get(clean_id)
+    repeating = _is_repeating_timer(job, info, meta)
     new_run_at = None
-    if paused_time_left is not None:
+    if not repeating and paused_time_left is not None:
         new_run_at = datetime.now(scheduler.timezone) + timedelta(seconds=int(paused_time_left))
-    
+
     if job is not None:
-        if new_run_at is not None:
+        if not repeating and new_run_at is not None:
             try:
                 job.reschedule(trigger=DateTrigger(run_date=new_run_at))
             except Exception:
                 job.modify(next_run_time=new_run_at)
         job.resume()
+        if repeating:
+            new_run_at = _trigger_next_run(job)
             
     if clean_id not in _timer_meta:
         _timer_meta[clean_id] = {"type": _infer_type(job) if job else "scheduled", "created_at": ""}
