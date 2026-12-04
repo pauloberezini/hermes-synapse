@@ -77,6 +77,33 @@ def test_wait_then_approve_allows(monkeypatch):
     assert _decision(out) == "allow"
 
 
+def test_wait_then_reject_returns_rejected_reason(monkeypatch):
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT", "1")
+    monkeypatch.setenv("HERMES_GATEWAY_WAIT_TIMEOUT_S", "2")
+
+    def _reject():
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            pending = [r for r in ApprovalQueue.get_pending() if r["agent_id"] == "h_rej"]
+            if pending:
+                ApprovalQueue.resolve(pending[0]["id"], "REJECTED")
+                return
+            time.sleep(0.05)
+
+    t = threading.Thread(target=_reject)
+    t.start()
+    out = handle_event({
+        "session_id": "h_rej",
+        "tool_name": "Bash",
+        "tool_input": {"command": "uname -a"},
+    })
+    t.join(timeout=3)
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert _decision(out) == "deny"
+    assert "rejected" in reason.lower()
+    assert "Awaiting human approval" not in reason
+
+
 def test_timeout_fail_closed_denies(monkeypatch):
     monkeypatch.setenv("HERMES_GATEWAY_WAIT", "1")
     monkeypatch.setenv("HERMES_GATEWAY_WAIT_TIMEOUT_S", "0.2")

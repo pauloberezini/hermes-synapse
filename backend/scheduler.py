@@ -26,14 +26,14 @@ from typing import Any, Dict, List, Optional
 
 try:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
-    from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+    from apscheduler.jobstores.memory import MemoryJobStore
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.date import DateTrigger
     from apscheduler.triggers.interval import IntervalTrigger
     from apscheduler.events import EVENT_JOB_MISSED
 except ImportError:
     AsyncIOScheduler = None  # type: ignore
-    SQLAlchemyJobStore = None  # type: ignore
+    MemoryJobStore = None  # type: ignore
     CronTrigger = None  # type: ignore
     DateTrigger = None  # type: ignore
     IntervalTrigger = None  # type: ignore
@@ -42,32 +42,17 @@ except ImportError:
 
 logger = logging.getLogger("hermes.scheduler")
 
-from backend.database import DB_PATH
-
-# ─── Scheduler singleton ────────────────────────────────────────────────────────
-if "PYTEST_CURRENT_TEST" in os.environ or not os.environ.get("DATABASE_URL"):
-    _DB_URL = "sqlite:///:memory:"
-else:
-    _DB_URL = os.environ.get(
-        "SCHEDULER_DB_URL",
-        os.environ.get("DATABASE_URL")
-    )
-
-if _DB_URL.startswith("postgres://"):
-    _DB_URL = _DB_URL.replace("postgres://", "postgresql://", 1)
-
-if SQLAlchemyJobStore is not None and AsyncIOScheduler is not None:
-    jobstore_kwargs = {"url": _DB_URL, "tablename": "apscheduler_jobs"}
-    if ":memory:" in _DB_URL:
-        try:
-            from sqlalchemy.pool import StaticPool
-            jobstore_kwargs["engine_options"] = {
-                "poolclass": StaticPool,
-                "connect_args": {"check_same_thread": False},
-            }
-        except Exception:
-            pass
-    _jobstore = SQLAlchemyJobStore(**jobstore_kwargs)
+# Jobs are durable in session_metadata and re-added by restore_state() on boot.
+# SQLAlchemyJobStore.wakeup() ran on the asyncio loop and blocked the whole
+# API when Postgres was paused/stopped (psycopg wait_conn).
+#
+# Misfire policy (same as the previous SQLAlchemyJobStore job_defaults):
+# coalesce=True — a backlog of the same DateTrigger fires once, not N times.
+# misfire_grace_time=14400 — if restore happens after run_at, APScheduler still
+# fires the job when the delay is within 4h; older misfires are skipped.
+# restore_state() must pass the original absolute run_at, not now+duration.
+if MemoryJobStore is not None and AsyncIOScheduler is not None:
+    _jobstore = MemoryJobStore()
     scheduler = AsyncIOScheduler(
         jobstores={"default": _jobstore},
         job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 14400},
@@ -91,6 +76,67 @@ _aps_exec_logger = logging.getLogger("apscheduler.executors.default")
 _aps_exec_filter = ApschedulerMissedJobFilter()
 if not any(isinstance(f, ApschedulerMissedJobFilter) for f in _aps_exec_logger.filters):
     _aps_exec_logger.addFilter(_aps_exec_filter)
+
+
+def _aware_run_at(dt: datetime, tz=None) -> datetime:
+    tz = tz or (scheduler.timezone if scheduler is not None else timezone.utc)
+    if dt.tzinfo is None:
+        localize = getattr(tz, "localize", None)
+        if callable(localize):
+            return localize(dt)
+        return dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
+
+
+def _format_run_at(dt: datetime) -> str:
+    return _aware_run_at(dt).isoformat()
+
+
+def _parse_run_at(value, tz=None) -> Optional[datetime]:
+    """Parse stored run_at / created_at / target_time. Naive strings are scheduler tz."""
+    if not value:
+        return None
+    tz = tz or (scheduler.timezone if scheduler is not None else timezone.utc)
+    text = str(value).strip()
+    parsed: Optional[datetime] = None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    return _aware_run_at(parsed, tz)
+
+
+def _parse_utc_row_time(value) -> Optional[datetime]:
+    """session_metadata.created_at is CURRENT_TIMESTAMP (UTC on SQLite and typical Postgres)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        tz = scheduler.timezone if scheduler is not None else timezone.utc
+        return dt.astimezone(tz)
+    return _parse_run_at(str(value).strip(), timezone.utc)
+
+
+def _resolve_one_shot_run_at(info: Dict, duration: int, row_created_at) -> Optional[datetime]:
+    """Absolute fire time: stored run_at, else created_at+duration. Never now+duration."""
+    run_at = _parse_run_at(info.get("run_at"))
+    if run_at is not None:
+        return run_at
+    created_dt = _parse_run_at(info.get("created_at"))
+    if created_dt is None:
+        created_dt = _parse_utc_row_time(row_created_at)
+    if created_dt is None:
+        return None
+    return created_dt + timedelta(seconds=duration)
 
 
 def _on_job_missed(event):
@@ -489,12 +535,20 @@ def add_timer(
         "type": "one-shot",
         "created_at": created_at,
         "duration": duration_seconds,
+        "run_at": _format_run_at(run_at),
         "status": "running",
         "agent_id": agent_id,
         "prompt": prompt,
         "label": label,
     }
-    _register_scheduled_session(timer_id, label, "one-shot", agent_id, prompt, status="running", extra={"duration": duration_seconds})
+    _register_scheduled_session(
+        timer_id, label, "one-shot", agent_id, prompt, status="running",
+        extra={
+            "duration": duration_seconds,
+            "run_at": _format_run_at(run_at),
+            "created_at": created_at,
+        },
+    )
     logger.info(f"One-shot timer scheduled: '{label}' in {duration_seconds}s (id={timer_id})")
     return timer_id
 
@@ -545,12 +599,20 @@ def add_alarm(
         "type": "alarm",
         "created_at": created_at,
         "target_time": target_time_str,
+        "run_at": _format_run_at(target_dt),
         "status": "running",
         "agent_id": agent_id,
         "prompt": prompt,
         "label": label,
     }
-    _register_scheduled_session(alarm_id, label, "alarm", agent_id, prompt, status="running", extra={"target_time": target_time_str})
+    _register_scheduled_session(
+        alarm_id, label, "alarm", agent_id, prompt, status="running",
+        extra={
+            "target_time": target_time_str,
+            "run_at": _format_run_at(target_dt),
+            "created_at": created_at,
+        },
+    )
     logger.info(f"Alarm scheduled: '{label}' at {target_time_str} (id={alarm_id})")
     return alarm_id
 
@@ -826,6 +888,14 @@ def update_timer(
         extra["interval_hours"] = interval_hours
     if cron_expr is not None:
         extra["cron_expr"] = cron_expr
+    stored_run_at = None
+    if task_type == "one-shot":
+        stored_run_at = run_at
+    elif task_type == "alarm":
+        stored_run_at = target_dt
+    if stored_run_at is not None:
+        extra["run_at"] = _format_run_at(stored_run_at)
+        meta_update["run_at"] = extra["run_at"]
 
     _register_scheduled_session(
         job_id=item_id,
@@ -841,23 +911,91 @@ def update_timer(
     return True
 
 
+def _job_run_at(job) -> Optional[datetime]:
+    if job is None:
+        return None
+    try:
+        nrt = job.next_run_time
+    except AttributeError:
+        nrt = None
+    if nrt is not None:
+        return nrt
+    trigger = getattr(job, "trigger", None)
+    return getattr(trigger, "run_date", None)
+
+
+def _load_schedule_info(clean_id: str) -> Optional[Dict]:
+    from backend.database import _execute
+    import json
+    session_id = f"task_{clean_id}"
+    rows = _execute(
+        "SELECT schedule_info FROM session_metadata WHERE session_id = ? OR job_id = ?",
+        (session_id, clean_id),
+    )
+    if not rows or not rows[0][0]:
+        return None
+    info_val = rows[0][0]
+    return json.loads(info_val) if isinstance(info_val, str) else dict(info_val)
+
+
+def _remaining_on_pause(job, info: Optional[Dict], meta: Optional[Dict]) -> Optional[int]:
+    now_tz = datetime.now(scheduler.timezone)
+    run_at = _job_run_at(job)
+    if run_at is None:
+        stored = (info or {}).get("run_at") or (meta or {}).get("run_at")
+        run_at = _parse_run_at(stored)
+    if run_at is None:
+        return None
+    return max(0, int((run_at - now_tz).total_seconds()))
+
+
+def _is_repeating_timer(job, info: Optional[Dict], meta: Optional[Dict]) -> bool:
+    if job is not None:
+        trigger = getattr(job, "trigger", None)
+        if DateTrigger is not None and isinstance(trigger, DateTrigger):
+            return False
+        if CronTrigger is not None and isinstance(trigger, CronTrigger):
+            return True
+        if IntervalTrigger is not None and isinstance(trigger, IntervalTrigger):
+            return True
+    task_type = (meta or {}).get("type") or (info or {}).get("task_type")
+    return task_type in ("cron", "recurring")
+
+
+def _trigger_next_run(job) -> Optional[datetime]:
+    run_at = _job_run_at(job)
+    if run_at is not None:
+        return run_at
+    trigger = getattr(job, "trigger", None)
+    getter = getattr(trigger, "get_next_fire_time", None)
+    if not callable(getter):
+        return None
+    now_tz = datetime.now(scheduler.timezone)
+    return getter(now_tz, now_tz)
+
+
 def pause_timer(item_id: str) -> bool:
     clean_id = item_id.replace("task_", "") if item_id.startswith("task_") else item_id
     job = scheduler.get_job(clean_id) or scheduler.get_job(item_id)
-    if job is None and clean_id not in _timer_meta:
-        from backend.database import _execute
-        session_id = f"task_{clean_id}"
-        rows = _execute("SELECT schedule_info FROM session_metadata WHERE session_id = ? OR job_id = ?", (session_id, clean_id))
-        if not rows or not rows[0][0]:
-            return False
+    info = None
+    try:
+        info = _load_schedule_info(clean_id)
+    except Exception:
+        info = None
+    if job is None and clean_id not in _timer_meta and not info:
+        return False
 
-    paused_time_left = None
+    already_paused = (
+        (_timer_meta.get(clean_id) or {}).get("status") == "paused"
+        or (info or {}).get("status") == "paused"
+    )
+    if already_paused and (_timer_meta.get(clean_id) or {}).get("paused_time_left") is not None:
+        paused_time_left = int(_timer_meta[clean_id]["paused_time_left"])
+    elif already_paused and info and info.get("paused_time_left") is not None:
+        paused_time_left = int(info["paused_time_left"])
+    else:
+        paused_time_left = _remaining_on_pause(job, info, _timer_meta.get(clean_id))
     if job is not None:
-        next_run = getattr(job, "next_run_time", None)
-        if next_run:
-            from datetime import datetime
-            now_tz = datetime.now(scheduler.timezone)
-            paused_time_left = max(0, int((next_run - now_tz).total_seconds()))
         job.pause()
         
     if clean_id not in _timer_meta:
@@ -873,11 +1011,11 @@ def pause_timer(item_id: str) -> bool:
         rows = _execute("SELECT schedule_info FROM session_metadata WHERE session_id = ? OR job_id = ?", (session_id, clean_id))
         if rows and rows[0][0]:
             info_val = rows[0][0]
-            info = json.loads(info_val) if isinstance(info_val, str) else info_val
-            info["status"] = "paused"
+            stored = json.loads(info_val) if isinstance(info_val, str) else info_val
+            stored["status"] = "paused"
             if paused_time_left is not None:
-                info["paused_time_left"] = paused_time_left
-            _execute("UPDATE session_metadata SET schedule_info = ? WHERE session_id = ? OR job_id = ?", (json.dumps(info), session_id, clean_id))
+                stored["paused_time_left"] = paused_time_left
+            _execute("UPDATE session_metadata SET schedule_info = ? WHERE session_id = ? OR job_id = ?", (json.dumps(stored), session_id, clean_id))
     except Exception as err:
         logger.error(f"Failed to update session_metadata for paused timer {item_id}: {err}")
     logger.info(f"Timer {item_id} paused")
@@ -887,26 +1025,39 @@ def pause_timer(item_id: str) -> bool:
 def resume_timer(item_id: str) -> bool:
     clean_id = item_id.replace("task_", "") if item_id.startswith("task_") else item_id
     job = scheduler.get_job(clean_id) or scheduler.get_job(item_id)
-    if job is None and clean_id not in _timer_meta:
-        from backend.database import _execute
-        session_id = f"task_{clean_id}"
-        rows = _execute("SELECT schedule_info FROM session_metadata WHERE session_id = ? OR job_id = ?", (session_id, clean_id))
-        if not rows or not rows[0][0]:
-            return False
+    info = None
+    try:
+        info = _load_schedule_info(clean_id)
+    except Exception:
+        info = None
+    if job is None and clean_id not in _timer_meta and not info:
+        return False
 
     paused_time_left = _timer_meta.get(clean_id, {}).get("paused_time_left")
-    
+    if paused_time_left is None and info:
+        paused_time_left = info.get("paused_time_left")
+
+    meta = _timer_meta.get(clean_id)
+    repeating = _is_repeating_timer(job, info, meta)
+    new_run_at = None
+    if not repeating and paused_time_left is not None:
+        new_run_at = datetime.now(scheduler.timezone) + timedelta(seconds=int(paused_time_left))
+
     if job is not None:
+        if not repeating and new_run_at is not None:
+            try:
+                job.reschedule(trigger=DateTrigger(run_date=new_run_at))
+            except Exception:
+                job.modify(next_run_time=new_run_at)
         job.resume()
-        if paused_time_left is not None:
-            from datetime import datetime, timedelta
-            now_tz = datetime.now(scheduler.timezone)
-            new_next_run = now_tz + timedelta(seconds=paused_time_left)
-            job.modify(next_run_time=new_next_run)
+        if repeating:
+            new_run_at = _trigger_next_run(job)
             
     if clean_id not in _timer_meta:
         _timer_meta[clean_id] = {"type": _infer_type(job) if job else "scheduled", "created_at": ""}
     _timer_meta[clean_id]["status"] = "running"
+    if new_run_at is not None:
+        _timer_meta[clean_id]["run_at"] = _format_run_at(new_run_at)
     if "paused_time_left" in _timer_meta[clean_id]:
         del _timer_meta[clean_id]["paused_time_left"]
         
@@ -917,11 +1068,13 @@ def resume_timer(item_id: str) -> bool:
         rows = _execute("SELECT schedule_info FROM session_metadata WHERE session_id = ? OR job_id = ?", (session_id, clean_id))
         if rows and rows[0][0]:
             info_val = rows[0][0]
-            info = json.loads(info_val) if isinstance(info_val, str) else info_val
-            info["status"] = "running"
-            if "paused_time_left" in info:
-                del info["paused_time_left"]
-            _execute("UPDATE session_metadata SET schedule_info = ? WHERE session_id = ? OR job_id = ?", (json.dumps(info), session_id, clean_id))
+            stored = json.loads(info_val) if isinstance(info_val, str) else info_val
+            stored["status"] = "running"
+            if "paused_time_left" in stored:
+                del stored["paused_time_left"]
+            if new_run_at is not None:
+                stored["run_at"] = _format_run_at(new_run_at)
+            _execute("UPDATE session_metadata SET schedule_info = ? WHERE session_id = ? OR job_id = ?", (json.dumps(stored), session_id, clean_id))
     except Exception as err:
         logger.error(f"Failed to update session_metadata for resumed timer {item_id}: {err}")
     logger.info(f"Timer {item_id} resumed")
@@ -1430,15 +1583,19 @@ def restore_state() -> None:
         logger.debug(f"Error auditing scheduler.get_jobs in restore_state: {_je}")
 
     try:
+        import json
         from backend.database import _execute
 
         # 2. Directly purge any zombie event records via private plugin hook
         hook("purge_zombie_event_jobs")
 
-        rows = _execute("SELECT session_id, title, agent_id, job_id, schedule_type, schedule_info FROM session_metadata WHERE is_scheduled = 1")
+        rows = _execute(
+            "SELECT session_id, title, agent_id, job_id, schedule_type, schedule_info, created_at "
+            "FROM session_metadata WHERE is_scheduled = 1"
+        )
         restored_count = 0
         for r in rows:
-            session_id, title, agent_id, job_id, schedule_type, schedule_info_raw = r
+            session_id, title, agent_id, job_id, schedule_type, schedule_info_raw, row_created_at = r
             if not job_id or job_id == "skill_distillation":
                 continue
             
@@ -1478,7 +1635,11 @@ def restore_state() -> None:
             status = info.get("status") or "running"
             chat_id = info.get("chat_id", "dashboard")
             sched_tz = getattr(scheduler, "timezone", timezone.utc) if scheduler is not None else timezone.utc
-            created_at = info.get("created_at") or datetime.now(sched_tz).strftime("%Y-%m-%d %H:%M:%S")
+            created_at = (
+                info.get("created_at")
+                or (str(row_created_at) if row_created_at else None)
+                or datetime.now(sched_tz).strftime("%Y-%m-%d %H:%M:%S")
+            )
 
             cron_expr_raw = info.get("cron_expr")
             cron_healed = False
@@ -1499,6 +1660,7 @@ def restore_state() -> None:
                 "cron_expr": cron_expr_raw,
                 "duration": info.get("duration"),
                 "target_time": info.get("target_time"),
+                "run_at": info.get("run_at"),
                 "status": status,
                 "paused_time_left": info.get("paused_time_left"),
             }
@@ -1573,36 +1735,72 @@ def restore_state() -> None:
                         job.pause()
                     restored_count += 1
                 elif task_type == "one-shot":
-                    duration = int(info.get("duration") or 60)
-                    run_at = datetime.now(scheduler.timezone) + timedelta(seconds=duration)
-                    job = scheduler.add_job(
-                        _job_one_shot,
-                        trigger=DateTrigger(run_date=run_at),
-                        kwargs={"job_id": job_id, "label": label, "duration": duration,
-                                "chat_id": chat_id, "agent_id": agent_id, "prompt": prompt,
-                                "created_at": created_at, "task_type": "one-shot"},
-                        id=job_id, name=label, replace_existing=True,
-                    )
-                    if status == "paused":
-                        job.pause()
-                    restored_count += 1
+                    try:
+                        duration = int(info.get("duration") or 60)
+                        # Absolute run_at from scheduling time. now+duration after a
+                        # restart delayed every restored one-shot by the downtime.
+                        # Old add_timer extra was {duration} only; use JSON created_at
+                        # or session_metadata.created_at (UTC), never now+duration.
+                        # Past run_at: keep it; job_defaults misfire_grace_time=14400
+                        # / coalesce=True match the old SQLAlchemyJobStore setup.
+                        run_at = _resolve_one_shot_run_at(info, duration, row_created_at)
+                        if status == "paused" and info.get("paused_time_left") is not None:
+                            run_at = datetime.now(scheduler.timezone) + timedelta(
+                                seconds=int(info["paused_time_left"])
+                            )
+                        if run_at is None:
+                            logger.warning("Skipping one-shot %s: no run_at or created_at", job_id)
+                            continue
+                        job = scheduler.add_job(
+                            _job_one_shot,
+                            trigger=DateTrigger(run_date=run_at),
+                            kwargs={"job_id": job_id, "label": label, "duration": duration,
+                                    "chat_id": chat_id, "agent_id": agent_id, "prompt": prompt,
+                                    "created_at": created_at, "task_type": "one-shot"},
+                            id=job_id, name=label, replace_existing=True,
+                        )
+                        if status == "paused":
+                            job.pause()
+                        if not info.get("run_at"):
+                            info["run_at"] = _format_run_at(run_at)
+                            _register_scheduled_session(
+                                job_id, label, "one-shot", agent_id, prompt, status=status, extra=info,
+                            )
+                        restored_count += 1
+                    except Exception as err:
+                        logger.error(f"Failed restoring one-shot job {job_id}: {err}")
                 elif task_type == "alarm":
-                    target_time_str = info.get("target_time") or created_at
-                    from zoneinfo import ZoneInfo
-                    tz = ZoneInfo("Asia/Jerusalem")
-                    now_tz = datetime.now(tz)
-                    target_dt = now_tz + timedelta(minutes=5)
-                    job = scheduler.add_job(
-                        _job_alarm,
-                        trigger=DateTrigger(run_date=target_dt),
-                        kwargs={"job_id": job_id, "label": label, "chat_id": chat_id,
-                                "target_time_str": target_time_str, "agent_id": agent_id, "prompt": prompt,
-                                "created_at": created_at, "task_type": "alarm"},
-                        id=job_id, name=label, replace_existing=True,
-                    )
-                    if status == "paused":
-                        job.pause()
-                    restored_count += 1
+                    try:
+                        from zoneinfo import ZoneInfo
+                        tz = ZoneInfo("Asia/Jerusalem")
+                        target_time_str = info.get("target_time") or created_at
+                        target_dt = _parse_run_at(info.get("run_at"), tz)
+                        if target_dt is None:
+                            target_dt = _parse_run_at(target_time_str, tz)
+                        if status == "paused" and info.get("paused_time_left") is not None:
+                            target_dt = datetime.now(tz) + timedelta(
+                                seconds=int(info["paused_time_left"])
+                            )
+                        if target_dt is None:
+                            continue
+                        job = scheduler.add_job(
+                            _job_alarm,
+                            trigger=DateTrigger(run_date=target_dt),
+                            kwargs={"job_id": job_id, "label": label, "chat_id": chat_id,
+                                    "target_time_str": target_time_str, "agent_id": agent_id, "prompt": prompt,
+                                    "created_at": created_at, "task_type": "alarm"},
+                            id=job_id, name=label, replace_existing=True,
+                        )
+                        if status == "paused":
+                            job.pause()
+                        if not info.get("run_at"):
+                            info["run_at"] = _format_run_at(target_dt)
+                            _register_scheduled_session(
+                                job_id, label, "alarm", agent_id, prompt, status=status, extra=info,
+                            )
+                        restored_count += 1
+                    except Exception as err:
+                        logger.error(f"Failed restoring alarm job {job_id}: {err}")
 
         logger.info(f"Scheduler: restored {restored_count} tasks from session_metadata DB table.")
     except Exception as e:

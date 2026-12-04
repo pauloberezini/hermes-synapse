@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### ⏰ Timers
+- Pause/resume keeps cron and interval triggers (next fire from the trigger). One-shot and alarm jobs still shift by remaining time: pausing an alarm delays it by the pause duration.
+
 ### 🛡️ Gateway classifier default-deny
 - PreToolUse / `classify.py` never auto-allows unknown tools or letter-case variants. Empty names and control characters deny. `mcp__*` and unknowns go to approval (deny if the queue cannot take the call).
 - Explicit allowlist `Read`, `Grep`, `Glob`, `LS` (override with `HERMES_GATEWAY_SAFE_TOOLS`). Risky builtins including `WebFetch`, `WebSearch`, and `Task` stay gated. Approval binding (exact name + args, single use) is unchanged.
