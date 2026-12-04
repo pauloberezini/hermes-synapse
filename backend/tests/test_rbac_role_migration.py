@@ -175,3 +175,51 @@ def test_migration_audit_has_no_emails_and_names_user_ids(monkeypatch):
     blob = " ".join(str(x) for row in rows for x in row)
     assert "secret.owner@example.test" not in blob
     assert "mig-a" in blob
+
+
+def _live_postgres_url() -> str:
+    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
+    require = os.environ.get("HERMES_REQUIRE_POSTGRES_TESTS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if url:
+        return url
+    if require:
+        pytest.fail("HERMES_TEST_POSTGRES_URL is required when HERMES_REQUIRE_POSTGRES_TESTS=1")
+    pytest.skip("HERMES_TEST_POSTGRES_URL not set")
+
+
+def test_migration_idempotent_on_live_postgres(monkeypatch):
+    url = _live_postgres_url()
+    monkeypatch.delenv("HERMES_OWNER_EMAIL", raising=False)
+    backend = db_mod.PostgresBackend(url)
+    db_mod._set_backend_for_tests(backend)
+    try:
+        db_mod.init_db()
+        db_mod._execute("DELETE FROM users")
+        db_mod._execute(
+            "DELETE FROM app_settings WHERE key = ?",
+            ("rbac_role_source_migrated",),
+        )
+        from backend.auth import ensure_user
+
+        ensure_user("early-pg", role="viewer")
+        ensure_user("late-pg", role="viewer")
+        db_mod._execute("UPDATE users SET created_at = 1 WHERE id = ?", ("early-pg",))
+        db_mod._execute("UPDATE users SET created_at = 2 WHERE id = ?", ("late-pg",))
+        migrate_user_roles()
+        roles = _user_roles()
+        assert roles["early-pg"] == "admin"
+        assert roles["late-pg"] == "viewer"
+        before = _migration_audit_count()
+        assert before >= 1
+        migrate_user_roles()
+        migrate_user_roles()
+        assert _user_roles() == roles
+        assert _migration_audit_count() == before
+        result = verify_chain()
+        assert result.ok, result.error
+    finally:
+        db_mod._set_backend_for_tests(db_mod.SQLiteBackend())
