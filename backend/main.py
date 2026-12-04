@@ -667,7 +667,8 @@ async def parse_pdf(file: UploadFile = File(...)):
 async def list_uploads():
     import os
     uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "uploads")
-    os.makedirs(uploads_dir, exist_ok=True)
+    if not os.path.isdir(uploads_dir):
+        return []
     try:
         files = os.listdir(uploads_dir)
         result = []
@@ -1105,7 +1106,27 @@ async def export_signed_decisions_api(
 @app.get("/api/governance/audit/key")
 async def audit_key_api():
     """Read-only installation public key and fingerprint. Auth via existing middleware."""
+    from backend.audit_signing import SigningUnavailable, load_install_key
+
+    try:
+        key = load_install_key()
+    except SigningUnavailable:
+        return _signing_unavailable()
+    if key is None:
+        raise HTTPException(status_code=404, detail="audit signing key not found")
+    return key.public_info()
+
+
+@app.post("/api/governance/audit/key")
+async def create_audit_key_api(request: Request):
+    """Create the installation signing key if missing. Admin only."""
+    from backend.auth import check_rbac_permission
     from backend.audit_signing import SigningUnavailable, ensure_install_key
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    if not check_rbac_permission(token, "admin"):
+        raise HTTPException(status_code=403, detail="Creating the audit signing key requires admin role")
 
     try:
         return ensure_install_key().public_info()
@@ -1682,6 +1703,7 @@ async def trigger_single_log_distillation_api(log_id: int):
     saved_skill = distiller.save_and_index_skill(skill_dict)
     return {"status": "success", "skill": saved_skill}
 
+# In-process list cache. TTL 3600s bounds provider calls (including from viewers).
 _models_cache = {"data": None, "timestamp": 0}
 
 @app.get("/api/models")
@@ -2255,10 +2277,18 @@ async def obsidian_delete_note(request: Request, path: str):
     
     return {"status": "success", "message": f"Note {path} deleted successfully."}
 
+# Client-to-server WebSocket types. Unlisted types are ignored (no writes).
+# Read-only types: authenticated viewer and up. Write/run types name a minimum role.
+WS_READONLY_CLIENT_TYPES = frozenset()
+WS_CLIENT_MESSAGE_ROLES = {
+    "chat_message": "operator",  # runs the agent, writes history, may attach files
+}
+
+
 @app.websocket("/api/ws")
 async def websocket_endpoint(websocket: WebSocket):
     token = websocket.query_params.get("token")
-    from backend.auth import validate_session
+    from backend.auth import check_rbac_permission, validate_session
     if not token or not validate_session(token):
         await websocket.accept()
         await websocket.close(code=1008)
@@ -2290,7 +2320,21 @@ async def websocket_endpoint(websocket: WebSocket):
             try:
                 import json
                 msg = json.loads(data)
-                if msg.get("type") == "chat_message":
+                msg_type = msg.get("type")
+                if msg_type in WS_READONLY_CLIENT_TYPES:
+                    continue
+                required_role = WS_CLIENT_MESSAGE_ROLES.get(msg_type)
+                if required_role is None:
+                    continue
+                if not check_rbac_permission(token, required_role):
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "code": "forbidden",
+                        "required_role": required_role,
+                        "message": f"This action requires {required_role} role or higher",
+                    }))
+                    continue
+                if msg_type == "chat_message":
                     user_text = msg.get("content", "")
                     chat_id = msg.get("chat_id", "dashboard")
 
