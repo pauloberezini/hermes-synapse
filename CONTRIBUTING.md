@@ -43,7 +43,17 @@ Pilot / shared host: `docker compose up` (requires `POSTGRES_PASSWORD`, `QDRANT_
 
 ```bash
 curl http://127.0.0.1:8000/api/status     # → {"status": "online", ...}
-open http://127.0.0.1:5173                # → Hermes Dashboard
+open http://127.0.0.1:5173                # → Hermes Dashboard (dev compose)
+```
+
+Against a running pilot stack (`127.0.0.1:9119` and, with the gateway override, `:8000`):
+
+```bash
+cd e2e
+npm ci && npx playwright install chromium
+export HS_STACK_ENV=../.env   # or export HERMES_GATEWAY_TOKEN
+npm run typecheck
+npm run test:smoke
 ```
 
 ---
@@ -111,6 +121,8 @@ frontend/
 │   ├── components/   # React components
 │   ├── tabs/         # Dashboard tab panels
 │   └── App.jsx       # Main app + routing
+
+e2e/                  # Playwright smoke + gateway approval tests (see e2e/README.md)
 ```
 
 ---
@@ -158,6 +170,7 @@ Before opening a PR, verify:
 - [ ] New skills gracefully degrade when keys are missing
 - [ ] No breaking changes to existing API routes without discussion
 - [ ] PR description explains *what* changed and *why*
+- [ ] If you changed the dashboard, auth, or the gateway approval flow, run `cd e2e && npm run test:smoke` against a running stack
 
 ---
 

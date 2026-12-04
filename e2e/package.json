@@ -1,0 +1,17 @@
+{
+  "name": "hermes-synapse-e2e",
+  "private": true,
+  "description": "Playwright smoke and gateway e2e for Hermes Synapse",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:smoke": "playwright test tests/smoke.spec.ts tests/gateway-approval.spec.ts",
+    "test:llm": "playwright test tests/llm-chat.spec.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^24.12.3",
+    "typescript": "~6.0.2"
+  }
+}
