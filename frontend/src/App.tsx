@@ -108,6 +108,7 @@ export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(!!getSafeStorageItem('jarvis_auth_token'));
   const [otpCode, setOtpCode] = useState('');
   const prevOtpLengthRef = useRef(0);
+  const otpVerifyInFlightRef = useRef(false);
   const [authStatus, setAuthStatus] = useState<'idle' | 'sending' | 'sent' | 'verifying' | 'error' | 'success'>('idle');
   const [authError, setAuthError] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -555,7 +556,8 @@ export default function App() {
   };
 
   const verifyOtpCode = async (code: string) => {
-    if (!code.trim()) return;
+    if (!code.trim() || otpVerifyInFlightRef.current) return;
+    otpVerifyInFlightRef.current = true;
     setAuthStatus('verifying');
     setAuthError('');
     try {
@@ -578,6 +580,8 @@ export default function App() {
     } catch (err) {
       setAuthStatus('error');
       setAuthError('Error verifying code.');
+    } finally {
+      otpVerifyInFlightRef.current = false;
     }
   };
 
@@ -604,6 +608,8 @@ export default function App() {
     setAuthStatus('idle');
   }, []);
 
+  // Auto-submit only on the <6→6 edge. Do not depend on authStatus: leaving
+  // 'verifying' after 401/429 used to re-POST the same code until rate-limit.
   useEffect(() => {
     const reachedSix = otpCode.length === 6 && prevOtpLengthRef.current < 6;
     prevOtpLengthRef.current = otpCode.length;

@@ -349,4 +349,23 @@ describe('App Component', () => {
     expect(JSON.parse(String(calls[1][1]?.body)).code).toBe('000001');
     unmount();
   });
+
+  it('retries a failed OTP when the form is submitted without changing the code', async () => {
+    const fetchMock = stubOtpFetch(401);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount } = render(<App />);
+    const input = await requestOtpAndFill('000000');
+    await screen.findByText(/Invalid or expired access code/i);
+
+    fireEvent.submit(input.closest('form')!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+    });
+
+    expect(verifyCodeCalls(fetchMock)).toHaveLength(2);
+    expect(screen.getByText(/Invalid or expired access code/i)).toBeInTheDocument();
+    unmount();
+  });
 });
