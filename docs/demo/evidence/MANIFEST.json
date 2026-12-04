@@ -1,8 +1,8 @@
 {
   "package": "hermes-evidence-sample",
-  "build_time_utc": "2026-11-28T16:38:47.310993+00:00",
-  "main_commit": "2267e4653d48cefeb2d87de94cfcdb6a5c02c677",
-  "demo_commit": "2267e4653d48cefeb2d87de94cfcdb6a5c02c677",
+  "build_time_utc": "2026-11-28T21:49:22.864047+00:00",
+  "main_commit": "5a125c6cece5f08861a45890645b9f6cb8d8ff98",
+  "demo_commit": "5a125c6cece5f08861a45890645b9f6cb8d8ff98",
   "generator": "scripts/demo_evidence.py",
   "data_source": "scripted demo, mocked shell and sandbox",
   "python": "3.12.3",
@@ -32,7 +32,7 @@
       "size": 1640
     },
     "config/config-snapshot.json": {
-      "sha256": "d1e9639ef18090cee4c6488967fc26048b3c2f1bcfe89208f3a781c01f701568",
+      "sha256": "142dd23661ed4eac8f1bdf5b026ed96bf2cf15647131edf295e37003c128d031",
       "size": 1304
     },
     "decision-log.tampered.zip": {
@@ -44,8 +44,8 @@
       "size": 2889
     },
     "limits/known-limits.md": {
-      "sha256": "002576dda314176323eba5a778f03014dd06b0de74b012bbb790aca76e645e6f",
-      "size": 1324
+      "sha256": "de608470eb85b619d73656f2588383869b426556b19b2013e0559c860056b46b",
+      "size": 1354
     },
     "negative-control-expected-output.txt": {
       "sha256": "07d02c281ff9c42ee6afaa9b2629dfb10284617ad6639b2da1eb91bf729ced21",

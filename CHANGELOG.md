@@ -12,14 +12,14 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 - Do not enable on first boot: generate and pin the fingerprint with the flag off, then set `true`. An empty volume with the flag on crash-loops (`restart: unless-stopped`).
 
 ### 🎬 7-minute demo stand
-- `make demo` / `make demo-reset` run a scripted agent against real `gate_tool`, payload-bound approve/reject, and offline decision-log verify (no LLM keys; risky tool bodies mocked).
+- `make demo` / `make demo-reset` run a scripted agent against real `gate_tool`, approve/reject tied to the exact tool call and arguments and usable once, and offline decision-log verify (no LLM keys; risky tool bodies mocked).
 - Talk track: `docs/demo/DEMO.md`. Headless coverage: `backend/tests/test_demo_flow.py`.
 - The stand pins `CODE_AGENTS_ENABLED=true` on approval/`execute_code` steps and `=false` on the kill-switch beat, so a fail-safe process default cannot change the story.
 - Reject path is a customer-CSV export (`execute_command`), not `rm -rf`. Approvals modal subtitle matches the queue. Terminal GIF is rendered from the cast at a fixed cols/rows size.
 - `make evidence` packs an anonymized sample under `docs/demo/evidence/` from the demo export (hash-chain zip, verifier OK/FAIL, hashed approve/reject list, gate policy). The pack is a demonstration of the zip export, which carries no signatures. The JSON export carries signatures on checkpoints; this sample pack does not include those.
 
 ### 🛡️ R1-2: gate `execute_code`
-- Code Engineer / Data Analyst sandbox calls go through `gate_tool` (permission intersection, one-shot payload-bound HITL, decision log).
+- Code Engineer / Data Analyst sandbox calls go through `gate_tool` (permission intersection, one-shot HITL tied to the exact tool call and arguments, decision log).
 - Nested orchestrators skip the code/analyst step when `python_sandbox` is not in the effective skill set.
 - Kill switch `CODE_AGENTS_ENABLED` (**default false**); unrecognised and unset values fail closed.
 - **Migration:** installs that relied on the previous default-on behavior must set `CODE_AGENTS_ENABLED=true` in `.env` and recreate the backend.

@@ -66,6 +66,10 @@ def test_demo_flow_headless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert "entry_hash mismatch" in result.offline_tamper
     assert result.export_path is not None and result.export_path.is_file()
     assert result.tamper_path is not None and result.tamper_path.is_file()
+    assert result.signed_export_path is not None and result.signed_export_path.is_file()
+    assert result.signed_export_path.name == "export.signed.json"
+    assert result.signed_ok.startswith("ok checked=")
+    assert "fingerprint=" in result.signed_ok
     assert len(result.bundle_hash_reject) == 64
     assert result.bundle_hash_reject != result.bundle_hash_approve
 
@@ -101,6 +105,9 @@ def test_demo_cli_headless(tmp_path: Path) -> None:
     assert "CODE_AGENTS_ENABLED=true (explicit, consume path)" in proc.stdout
     assert "CODE_AGENTS_ENABLED=false (explicit, kill switch)" in proc.stdout
     assert "status=DISABLED" in proc.stdout
+    assert "export.signed.json" in proc.stdout
+    assert "hermes_audit_verify" in proc.stdout
+    assert "fingerprint=" in proc.stdout
     recap = " ".join(proc.stdout.split())
     assert (
         "The zip export is tamper-evident when you pin the head hash and carries no signatures. "
@@ -129,9 +136,30 @@ def test_demo_offline_verify_goes_through_wrapper() -> None:
     demo = (_ROOT / "scripts" / "demo.py").read_text(encoding="utf-8")
     assert "demo_verify.py" in demo
     assert "verify_decision_log.py" not in demo
+    assert "hermes_audit_verify" in demo
+    assert "export.signed.json" in demo
     wrapper = (_ROOT / "scripts" / "demo_verify.py").read_text(encoding="utf-8")
     assert "HERMES_DEMO_VERIFIER" in wrapper
     assert "verify_decision_log.py" in wrapper
+
+
+def test_demo_ephemeral_signing_key_is_0600(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stat as statmod
+
+    from backend.audit_signing import reset_for_tests
+
+    demo = _demo()
+    monkeypatch.delenv("HERMES_AUDIT_KEY_PATH", raising=False)
+    monkeypatch.setattr("backend.audit_signing.DEFAULT_KEY_NAME", "missing-demo-audit.key")
+    reset_for_tests()
+    try:
+        path = demo.ensure_demo_signing_key(log=lambda *_a, **_k: None)
+        assert path.is_file()
+        assert (path.stat().st_mode & 0o777) == statmod.S_IRUSR | statmod.S_IWUSR
+        assert "hermes-demo-audit-" in str(path)
+        assert path.resolve() != (_ROOT / "backend" / "data" / "audit_ed25519.key").resolve()
+    finally:
+        reset_for_tests()
 
 
 def test_demo_media_files_exist() -> None:

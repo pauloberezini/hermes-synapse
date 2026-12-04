@@ -358,6 +358,11 @@ export function ApprovalsModal({ isOpen, onClose, onResolved }: ApprovalsModalPr
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      {req.approver ? (
+                        <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
+                          by {req.approver}
+                        </span>
+                      ) : null}
                       <span
                         style={{
                           fontSize: '0.7rem',
@@ -400,6 +405,11 @@ export function ApprovalsModal({ isOpen, onClose, onResolved }: ApprovalsModalPr
                         <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
                           "{req.description}"
                         </div>
+                        {(req.approver || detail?.approver) ? (
+                          <div style={{ fontSize: '0.75rem', color: '#cbd5e1' }}>
+                            Approver: {req.approver || detail?.approver}
+                          </div>
+                        ) : null}
 
                         <div>
                           <span style={{ fontSize: '0.7rem', color: '#64748b' }}>args (pretty JSON):</span>

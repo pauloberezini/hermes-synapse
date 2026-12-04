@@ -99,3 +99,64 @@ def test_unauthenticated_get_by_id_401() -> None:
     client = TestClient(app)
     resp = client.get("/api/governance/approvals/1")
     assert resp.status_code == 401
+
+
+def test_list_and_detail_expose_approver_from_decision_log() -> None:
+    from backend.identity import Principal
+
+    bundle = build_bundle("test_agent", "execute_command", {"command": "id"}, None)
+    req_id = ApprovalQueue.request_approval(
+        "test_agent",
+        "execute_command",
+        {"command": "id"},
+        bundle=bundle,
+    )
+    pending = ApprovalQueue.get_detail(req_id)
+    assert pending is not None
+    assert pending["approver"] is None
+
+    operator = Principal(subject="alice", roles=("admin",), auth_method="otp")
+    assert ApprovalQueue.resolve(req_id, "APPROVED", "ok", principal=operator)
+
+    listed = ApprovalQueue.get_all()
+    item = next(row for row in listed if row["id"] == req_id)
+    assert item["approver"] == "alice"
+
+    detail = ApprovalQueue.get_detail(req_id)
+    assert detail is not None
+    assert detail["approver"] == "alice"
+
+    client = _client()
+    resp = client.get("/api/governance/approvals")
+    assert resp.status_code == 200
+    api_item = next(row for row in resp.json() if row["id"] == req_id)
+    assert api_item["approver"] == "alice"
+
+    resp = client.get(f"/api/governance/approvals/{req_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["approver"] == "alice"
+    assert any(
+        entry.get("event") == "APPROVED" and entry.get("actor_subject") == "alice"
+        for entry in body.get("decisions") or []
+    )
+
+
+def test_consumed_keeps_human_approver_not_system() -> None:
+    from backend.identity import Principal
+
+    bundle = build_bundle("test_agent", "execute_command", {"command": "uname"}, None)
+    req_id = ApprovalQueue.request_approval(
+        "test_agent",
+        "execute_command",
+        {"command": "uname"},
+        bundle=bundle,
+    )
+    operator = Principal(subject="bob", roles=("admin",), auth_method="otp")
+    assert ApprovalQueue.resolve(req_id, "APPROVED", principal=operator)
+    ApprovalQueue.consume(req_id)
+    assert ApprovalQueue.get_status(req_id) == "CONSUMED"
+    detail = ApprovalQueue.get_detail(req_id)
+    assert detail is not None
+    assert detail["approver"] == "bob"
+    assert detail["approver"] != "system"

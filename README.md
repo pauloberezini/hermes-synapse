@@ -46,7 +46,7 @@ docker compose up -d --build
 
 - A visual DAG of orchestrators and specialists. No cycles. Children cannot gain tools the parent does not have.
 - Dynamic LLM planning instead of a hardcoded pipeline.
-- A gate on risky tools. The operator reads the claim and the source, approves a payload hash, and then the agent has to send the same call again before anything runs. A replay is a new `PENDING` request.
+- A gate on risky tools. The operator reads the claim, the source and the exact arguments, approves that tool call, and then the agent has to send the same call again before anything runs. A replay is a new `PENDING` request.
 - An append-only, hash-chained decision log you can export and check with a stdlib Python script. No Hermes install, no network.
 
 Self-hosted. MIT. Docker Compose. Built by [Pavel Bereznichenko](https://github.com/pauloberezini) at [SupplyAlpha.ai](https://supplyalpha.ai).
@@ -201,7 +201,7 @@ Plugins can add names via `high_risk_tools()`. MCP tools go through `mcp_tool_ne
 
 The match key is **session id + action + payload**, not a global "this agent is trusted" flag. An approval granted in chat A cannot be spent in chat B.
 
-### Payload-bound, single-use approvals
+### Approvals tied to the exact tool call and arguments, usable once
 
 1. First call of a high-risk tool → `PENDING`, evidence row, `REQUESTED` log event. The tool reply is `PENDING_APPROVAL` plus a hint to call again with identical arguments after approval.
 2. Operator reviews CLAIM (tool, agent display name, session, args, `bundle_hash`) and SOURCE (plan step or `direct_route` user instruction, upstream excerpts).
@@ -285,7 +285,7 @@ python3 scripts/verify_decision_log.py decisions.zip --pin <head_hash>
 
 | ID | What it means |
 |---|---|
-| **R1-2** | Closed. `execute_code` is in `HIGH_RISK_TOOLS` and calls `gate_tool` before the sandbox POST. Approval is bound to the source (`{"code": ...}`) and consumed once. A PENDING/REJECTED result does not enter the auto-correct loop; each new script is a new payload. Nested orchestrators skip code/analyst when `python_sandbox` is missing from the skill intersection. `CODE_AGENTS_ENABLED` defaults to false (fail closed on unset and unrecognised values). |
+| **R1-2** | Closed. `execute_code` is in `HIGH_RISK_TOOLS` and calls `gate_tool` before the sandbox POST. The approval is tied to the exact tool call and arguments (`{"code": ...}`), and is usable once. A PENDING/REJECTED result does not enter the auto-correct loop; each new script is a new payload. Nested orchestrators skip code/analyst when `python_sandbox` is missing from the skill intersection. `CODE_AGENTS_ENABLED` defaults to false (fail closed on unset and unrecognised values). |
 | **R2-4** | Raw tool args remain in `approval_requests.payload` for matching. Evidence and HTTP responses are masked. |
 | **R2-2** | A `REJECTED` call stays rejected for that session with no cooldown. |
 | **R2-6** | OTP sessions persist in `auth_sessions` (hash + TTL + revoke). |
