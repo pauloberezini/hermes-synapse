@@ -45,6 +45,12 @@ logger = logging.getLogger("hermes.scheduler")
 # Jobs are durable in session_metadata and re-added by restore_state() on boot.
 # SQLAlchemyJobStore.wakeup() ran on the asyncio loop and blocked the whole
 # API when Postgres was paused/stopped (psycopg wait_conn).
+#
+# Misfire policy (same as the previous SQLAlchemyJobStore job_defaults):
+# coalesce=True — a backlog of the same DateTrigger fires once, not N times.
+# misfire_grace_time=14400 — if restore happens after run_at, APScheduler still
+# fires the job when the delay is within 4h; older misfires are skipped.
+# restore_state() must pass the original absolute run_at, not now+duration.
 if MemoryJobStore is not None and AsyncIOScheduler is not None:
     _jobstore = MemoryJobStore()
     scheduler = AsyncIOScheduler(
@@ -70,6 +76,38 @@ _aps_exec_logger = logging.getLogger("apscheduler.executors.default")
 _aps_exec_filter = ApschedulerMissedJobFilter()
 if not any(isinstance(f, ApschedulerMissedJobFilter) for f in _aps_exec_logger.filters):
     _aps_exec_logger.addFilter(_aps_exec_filter)
+
+
+def _aware_run_at(dt: datetime, tz=None) -> datetime:
+    tz = tz or (scheduler.timezone if scheduler is not None else timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
+
+
+def _format_run_at(dt: datetime) -> str:
+    return _aware_run_at(dt).isoformat()
+
+
+def _parse_run_at(value, tz=None) -> Optional[datetime]:
+    """Parse stored run_at / created_at / target_time. Naive strings are scheduler tz."""
+    if not value:
+        return None
+    tz = tz or (scheduler.timezone if scheduler is not None else timezone.utc)
+    text = str(value).strip()
+    parsed: Optional[datetime] = None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    return _aware_run_at(parsed, tz)
 
 
 def _on_job_missed(event):
@@ -468,12 +506,16 @@ def add_timer(
         "type": "one-shot",
         "created_at": created_at,
         "duration": duration_seconds,
+        "run_at": _format_run_at(run_at),
         "status": "running",
         "agent_id": agent_id,
         "prompt": prompt,
         "label": label,
     }
-    _register_scheduled_session(timer_id, label, "one-shot", agent_id, prompt, status="running", extra={"duration": duration_seconds})
+    _register_scheduled_session(
+        timer_id, label, "one-shot", agent_id, prompt, status="running",
+        extra={"duration": duration_seconds, "run_at": _format_run_at(run_at)},
+    )
     logger.info(f"One-shot timer scheduled: '{label}' in {duration_seconds}s (id={timer_id})")
     return timer_id
 
@@ -524,12 +566,16 @@ def add_alarm(
         "type": "alarm",
         "created_at": created_at,
         "target_time": target_time_str,
+        "run_at": _format_run_at(target_dt),
         "status": "running",
         "agent_id": agent_id,
         "prompt": prompt,
         "label": label,
     }
-    _register_scheduled_session(alarm_id, label, "alarm", agent_id, prompt, status="running", extra={"target_time": target_time_str})
+    _register_scheduled_session(
+        alarm_id, label, "alarm", agent_id, prompt, status="running",
+        extra={"target_time": target_time_str, "run_at": _format_run_at(target_dt)},
+    )
     logger.info(f"Alarm scheduled: '{label}' at {target_time_str} (id={alarm_id})")
     return alarm_id
 
@@ -805,6 +851,14 @@ def update_timer(
         extra["interval_hours"] = interval_hours
     if cron_expr is not None:
         extra["cron_expr"] = cron_expr
+    stored_run_at = None
+    if task_type == "one-shot":
+        stored_run_at = run_at
+    elif task_type == "alarm":
+        stored_run_at = target_dt
+    if stored_run_at is not None:
+        extra["run_at"] = _format_run_at(stored_run_at)
+        meta_update["run_at"] = extra["run_at"]
 
     _register_scheduled_session(
         job_id=item_id,
@@ -1479,6 +1533,7 @@ def restore_state() -> None:
                 "cron_expr": cron_expr_raw,
                 "duration": info.get("duration"),
                 "target_time": info.get("target_time"),
+                "run_at": info.get("run_at"),
                 "status": status,
                 "paused_time_left": info.get("paused_time_left"),
             }
@@ -1554,7 +1609,17 @@ def restore_state() -> None:
                     restored_count += 1
                 elif task_type == "one-shot":
                     duration = int(info.get("duration") or 60)
-                    run_at = datetime.now(scheduler.timezone) + timedelta(seconds=duration)
+                    # Absolute run_at from scheduling time. now+duration after a
+                    # restart delayed every restored one-shot by the downtime.
+                    # Past run_at: keep it; job_defaults misfire_grace_time=14400
+                    # / coalesce=True match the old SQLAlchemyJobStore setup.
+                    run_at = _parse_run_at(info.get("run_at"))
+                    if run_at is None:
+                        created_dt = _parse_run_at(created_at)
+                        if created_dt is not None:
+                            run_at = created_dt + timedelta(seconds=duration)
+                        else:
+                            run_at = datetime.now(scheduler.timezone) + timedelta(seconds=duration)
                     job = scheduler.add_job(
                         _job_one_shot,
                         trigger=DateTrigger(run_date=run_at),
@@ -1567,21 +1632,12 @@ def restore_state() -> None:
                         job.pause()
                     restored_count += 1
                 elif task_type == "alarm":
-                    target_time_str = info.get("target_time") or created_at
                     from zoneinfo import ZoneInfo
                     tz = ZoneInfo("Asia/Jerusalem")
-                    now_tz = datetime.now(tz)
-                    target_dt = now_tz + timedelta(minutes=5)
-                    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-                        try:
-                            parsed = datetime.strptime(str(target_time_str), fmt).replace(tzinfo=tz)
-                            if parsed > now_tz:
-                                target_dt = parsed
-                            else:
-                                target_dt = None
-                            break
-                        except ValueError:
-                            continue
+                    target_time_str = info.get("target_time") or created_at
+                    target_dt = _parse_run_at(info.get("run_at"), tz)
+                    if target_dt is None:
+                        target_dt = _parse_run_at(target_time_str, tz)
                     if target_dt is None:
                         continue
                     job = scheduler.add_job(

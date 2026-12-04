@@ -349,3 +349,95 @@ def test_scheduler_jobstore_wakeup_is_not_sqlalchemy():
     store.get_all_jobs()
     assert time.monotonic() - t0 < 0.25
 
+
+def test_restore_one_shot_keeps_absolute_run_at():
+    """Restart mid-timer must keep the original run_at, not now+duration."""
+    from backend.scheduler import scheduler as sched
+
+    timer_id = scheduler.add_timer("Keep RunAt", 30, "123")
+    original = sched.get_job(timer_id).trigger.run_date
+    assert original is not None
+
+    time.sleep(2)
+
+    for job in list(sched.get_jobs()):
+        job.remove()
+    scheduler._timer_meta.clear()
+    assert sched.get_job(timer_id) is None
+
+    scheduler.restore_state()
+    restored = sched.get_job(timer_id)
+    assert restored is not None
+    delta = (restored.trigger.run_date - original).total_seconds()
+    assert abs(delta) < 1.0, f"run_at shifted by {delta:.3f}s (expected unchanged)"
+
+
+def test_restore_one_shot_old_format_uses_created_at_plus_duration():
+    """Rows persisted before run_at was stored still restore the original fire time."""
+    import json
+    from backend.database import save_scheduled_session_metadata
+    from backend.scheduler import scheduler as sched
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Jerusalem")
+    job_id = "old-format-oneshot"
+    created = datetime.now(tz) - timedelta(seconds=10)
+    duration = 60
+    expected = created + timedelta(seconds=duration)
+    save_scheduled_session_metadata(
+        session_id=f"task_{job_id}",
+        title="⏰ Old Format",
+        agent_id="jarvis",
+        job_id=job_id,
+        schedule_type="one-shot",
+        schedule_info=json.dumps({
+            "job_id": job_id,
+            "label": "Old Format",
+            "task_type": "one-shot",
+            "status": "running",
+            "agent_id": "jarvis",
+            "created_at": created.strftime("%Y-%m-%d %H:%M:%S"),
+            "duration": duration,
+        }),
+        is_scheduled=1,
+    )
+    scheduler.restore_state()
+    restored = sched.get_job(job_id)
+    assert restored is not None
+    delta = (restored.trigger.run_date - expected).total_seconds()
+    assert abs(delta) < 2.0, f"old-format run_at off by {delta:.3f}s"
+
+
+def test_restore_one_shot_past_run_at_within_misfire_grace_is_kept():
+    """Same policy as SQLAlchemyJobStore: misfire_grace_time=14400, coalesce=True."""
+    import json
+    from backend.database import save_scheduled_session_metadata
+    from backend.scheduler import scheduler as sched
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Jerusalem")
+    job_id = "misfire-grace-oneshot"
+    run_at = datetime.now(tz) - timedelta(seconds=60)
+    save_scheduled_session_metadata(
+        session_id=f"task_{job_id}",
+        title="⏰ Misfire",
+        agent_id="jarvis",
+        job_id=job_id,
+        schedule_type="one-shot",
+        schedule_info=json.dumps({
+            "job_id": job_id,
+            "label": "Misfire",
+            "task_type": "one-shot",
+            "status": "running",
+            "agent_id": "jarvis",
+            "duration": 30,
+            "run_at": run_at.isoformat(),
+        }),
+        is_scheduled=1,
+    )
+    scheduler.restore_state()
+    restored = sched.get_job(job_id)
+    assert restored is not None
+    delta = (restored.trigger.run_date - run_at).total_seconds()
+    assert abs(delta) < 2.0, f"past run_at rewritten instead of kept ({delta:.3f}s)"
+
