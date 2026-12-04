@@ -97,6 +97,22 @@ The process needs the same database as the dashboard (`DATABASE_URL` for Postgre
 
 Built-in Claude Code / Cursor tools (`Bash`, `Edit`, `Write`, Cursor `Shell` / `Delete`) never appear on this socket. Gate those with the PreToolUse hook below.
 
+## Classifier (default-deny)
+
+`backend/gateway/classify.py` decides **allow**, **approval**, or **deny** before `decide()` talks to the queue. An unknown tool or a different letter case is never allowed.
+
+1. Strip surrounding whitespace. Empty names, or names that still contain control characters, are **deny** (no queue row).
+2. Match the rest case-insensitively against known names (`str.casefold`).
+3. `mcp__*` and any name that is not on the allowlist → **approval** (a human decides). If `gate_tool` cannot enqueue that call, **deny**. Never **allow**.
+4. Known risky tools (`Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Task`, Cursor `Shell`/`Write`/`Delete`, plus `HIGH_RISK_TOOLS`) keep their existing approval rules. A case variant such as `bash` gets the same classification as `Bash`, never weaker.
+5. Only the explicit read-only allowlist may auto-allow. Default in code: `Read`, `Grep`, `Glob`, `LS`. Override with `HERMES_GATEWAY_SAFE_TOOLS` (comma-separated; replaces the default). Putting a risky name on that list does not weaken it.
+
+The approval binding is unchanged: session + exact tool name + exact args, single use. Classification normalizes for the decision only; `bash` and `Bash` still do not share a queue row.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `HERMES_GATEWAY_SAFE_TOOLS` | `Read,Grep,Glob,LS` | Host builtins that may auto-allow. Unset or empty keeps the code default. |
+
 ## Claude Code / Cursor hook (milestone B)
 
 `scripts/gateway/claude_pre_tool_use.py` is stdlib-only. It reads the host event on stdin and `POST`s it to loopback:
@@ -126,7 +142,7 @@ The hook process must inherit `HERMES_GATEWAY_TOKEN`. Do not put it in `settings
 | `HERMES_HOOK_HTTP_TIMEOUT_S` | `45` | urllib timeout in the script (capped at 45s). |
 | `HERMES_HOOK_FORMAT` | `claude` | `cursor` for Cursor permission JSON. |
 
-**Pending-retry:** a high-risk builtin (`Bash`, `Edit`, `Write`, `NotebookEdit`, `MultiEdit`, Cursor `Shell`/`Write`/`Delete`) creates `PENDING`, logs `REQUESTED` + `HOOK`, and the hook returns **deny** with `Pending approval for {action} (request_id=…). Retry this tool with identical arguments after a human approves it in Hermes.` Approve in the dashboard, then the host retries identical arguments; the gate consumes once.
+**Pending-retry:** a high-risk builtin (`Bash`, `Edit`, `Write`, `NotebookEdit`, `MultiEdit`, `WebFetch`, `WebSearch`, `Task`, Cursor `Shell`/`Write`/`Delete`) or any unknown / `mcp__*` name creates `PENDING`, logs `REQUESTED` + `HOOK`, and the hook returns **deny** with `Pending approval for {action} (request_id=…). Retry this tool with identical arguments after a human approves it in Hermes.` Approve in the dashboard, then the host retries identical arguments; the gate consumes once. Read-only allowlisted names (`Read`, `Grep`, `Glob`, `LS`) return **allow** without a queue row.
 
 **Optional wait:** `HERMES_GATEWAY_WAIT=1` blocks inside the endpoint up to the hook wait cap (default 45s, always below the host hook timeout). On that wait timeout the hook **denies with the same pending-retry reason** (row stays `PENDING`). Set `HERMES_GATEWAY_ON_TIMEOUT=fail_closed` to deny without inviting a retry.
 
