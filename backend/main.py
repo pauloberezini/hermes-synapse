@@ -426,8 +426,17 @@ class SettingsUpdate(BaseModel):
 
 @app.get("/api/status")
 async def get_status():
+    import asyncio
+    from backend.database import ping_db
+
+    try:
+        db_up = await asyncio.wait_for(asyncio.to_thread(ping_db), timeout=4.0)
+    except asyncio.TimeoutError:
+        logger.warning("database ping timed out")
+        db_up = False
     return {
         "status": "online",
+        "db": "up" if db_up else "down",
         "agent": {
             "model": agent_instance.model,
             "max_history_len": agent_instance.max_history_len,

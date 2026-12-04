@@ -116,6 +116,47 @@ class SQLiteBackend(DatabaseBackend):
         _init_sqlite_schema()
 
 
+def _env_positive_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    if value < minimum:
+        return default
+    return value
+
+
+def _postgres_connect_args() -> dict:
+    """psycopg/psycopg2 connect_args: fail a down DB in a few seconds, not minutes."""
+    connect_timeout = _env_positive_int("HERMES_DB_CONNECT_TIMEOUT_S", 3)
+    # ponytail: 3s statement_timeout; raise HERMES_DB_STATEMENT_TIMEOUT_MS if exports stall
+    statement_ms = _env_positive_int("HERMES_DB_STATEMENT_TIMEOUT_MS", 3000)
+    return {
+        "connect_timeout": connect_timeout,
+        "options": f"-c statement_timeout={statement_ms}",
+        "keepalives": 1,
+        "keepalives_idle": 1,
+        "keepalives_interval": 1,
+        "keepalives_count": 2,
+        "tcp_user_timeout": connect_timeout * 1000,
+    }
+
+
+def _postgres_engine_kwargs() -> dict:
+    pool_timeout = _env_positive_int("HERMES_DB_POOL_TIMEOUT_S", 3)
+    return {
+        "pool_pre_ping": True,
+        "pool_size": 5,
+        "max_overflow": 10,
+        "pool_timeout": pool_timeout,
+        "pool_recycle": 1800,
+        "connect_args": _postgres_connect_args(),
+    }
+
+
 class PostgresBackend(DatabaseBackend):
     """Optional PostgreSQL backend — activated via DATABASE_URL env var.
 
@@ -141,14 +182,7 @@ class PostgresBackend(DatabaseBackend):
                 pass
 
         try:
-            self._engine = create_engine(
-                url, 
-                pool_pre_ping=True,
-                pool_size=5,
-                max_overflow=10,
-                pool_timeout=30,
-                pool_recycle=1800
-            )
+            self._engine = create_engine(url, **_postgres_engine_kwargs())
         except (ImportError, ModuleNotFoundError) as e:
             raise ImportError(
                 "PostgreSQL backend requires SQLAlchemy and psycopg (or psycopg2).\n"
@@ -262,6 +296,20 @@ def _get_backend() -> DatabaseBackend:
     if _backend is None:
         _backend = _create_backend()
     return _backend
+
+
+def ping_db() -> bool:
+    """Cheap liveness probe. Never raises; False on any connect/query error."""
+    try:
+        backend = _get_backend()
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return True
+    except Exception as exc:
+        logger.warning("database ping failed (%s)", type(exc).__name__)
+        return False
 
 
 def _set_backend_for_tests(backend: Optional[DatabaseBackend]) -> None:
