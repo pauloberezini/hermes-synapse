@@ -372,6 +372,46 @@ def test_restore_one_shot_keeps_absolute_run_at():
     assert abs(delta) < 1.0, f"run_at shifted by {delta:.3f}s (expected unchanged)"
 
 
+def test_restore_one_shot_duration_only_uses_row_created_at():
+    """BASE add_timer extra was {duration} only — no run_at and no JSON created_at."""
+    import json
+    from datetime import timezone as dt_timezone
+    from backend.database import save_scheduled_session_metadata, _execute
+    from backend.scheduler import scheduler as sched
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Jerusalem")
+    job_id = "duration-only-oneshot"
+    duration = 60
+    created_utc = datetime.now(dt_timezone.utc) - timedelta(seconds=10)
+    save_scheduled_session_metadata(
+        session_id=f"task_{job_id}",
+        title="⏰ Duration Only",
+        agent_id="jarvis",
+        job_id=job_id,
+        schedule_type="one-shot",
+        schedule_info=json.dumps({
+            "job_id": job_id,
+            "label": "Duration Only",
+            "task_type": "one-shot",
+            "status": "running",
+            "agent_id": "jarvis",
+            "duration": duration,
+        }),
+        is_scheduled=1,
+    )
+    _execute(
+        "UPDATE session_metadata SET created_at = ? WHERE job_id = ?",
+        (created_utc.strftime("%Y-%m-%d %H:%M:%S"), job_id),
+    )
+    scheduler.restore_state()
+    restored = sched.get_job(job_id)
+    assert restored is not None
+    expected = created_utc.astimezone(tz) + timedelta(seconds=duration)
+    delta = (restored.trigger.run_date - expected).total_seconds()
+    assert abs(delta) < 2.0, f"duration-only run_at off by {delta:.3f}s"
+
+
 def test_restore_one_shot_old_format_uses_created_at_plus_duration():
     """Rows persisted before run_at was stored still restore the original fire time."""
     import json
@@ -440,4 +480,7 @@ def test_restore_one_shot_past_run_at_within_misfire_grace_is_kept():
     assert restored is not None
     delta = (restored.trigger.run_date - run_at).total_seconds()
     assert abs(delta) < 2.0, f"past run_at rewritten instead of kept ({delta:.3f}s)"
+    defaults = sched._job_defaults
+    assert defaults.get("misfire_grace_time") == 14400
+    assert defaults.get("coalesce") is True
 
