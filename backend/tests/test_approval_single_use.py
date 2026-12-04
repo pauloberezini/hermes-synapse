@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -11,9 +12,11 @@ import pytest
 
 from backend import decision_log as dl
 from backend.gateway.decide import decide
-from backend.governance import ApprovalQueue
+from backend.governance import ApprovalQueue, gate_tool
 from backend.identity import Principal
 from backend.mcp_client import forget_mcp_server_tools
+
+_ADMIN = Principal("test", ("admin",))
 
 def teardown_function():
     forget_mcp_server_tools("gateway")
@@ -24,16 +27,17 @@ def _events_for(request_id: int) -> list[str]:
 
 
 def _postgres_url() -> str:
-    url = (
-        os.environ.get("HERMES_TEST_DATABASE_URL")
-        or os.environ.get("TEST_DATABASE_URL")
-        or ""
-    ).strip()
-    if not url:
-        pytest.fail(
-            "HERMES_REQUIRE_POSTGRES_TESTS=1 needs HERMES_TEST_DATABASE_URL or TEST_DATABASE_URL"
-        )
-    return url
+    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
+    require = os.environ.get("HERMES_REQUIRE_POSTGRES_TESTS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if url:
+        return url
+    if require:
+        pytest.fail("HERMES_TEST_POSTGRES_URL is required when HERMES_REQUIRE_POSTGRES_TESTS=1")
+    pytest.skip("HERMES_TEST_POSTGRES_URL not set")
 
 
 def _reset_postgres(pg) -> None:
@@ -128,7 +132,7 @@ def test_approval_single_use_under_concurrency(db_kind: str, n: int) -> None:
         first = decide(agent_id, "execute_command", payload, wait=False)
         assert first.effect == "pending"
         assert first.request_id is not None
-        ApprovalQueue.resolve(first.request_id, "APPROVED", principal=Principal("test", ("admin",)))
+        ApprovalQueue.resolve(first.request_id, "APPROVED", principal=_ADMIN)
         assert ApprovalQueue.get_status(first.request_id) == "APPROVED"
 
         results = _fire_concurrent(agent_id, payload, n)
@@ -156,3 +160,49 @@ def test_approval_single_use_under_concurrency(db_kind: str, n: int) -> None:
         assert _events_for(first.request_id) == ["REQUESTED", "APPROVED", "CONSUMED"]
         verified = dl.verify()
         assert verified.ok, verified.error
+
+
+def test_consume_returns_true_once_then_false() -> None:
+    req_id = ApprovalQueue.request_approval(
+        "consume_once",
+        "execute_command",
+        {"command": "echo once"},
+    )
+    ApprovalQueue.resolve(req_id, "APPROVED", principal=_ADMIN)
+    assert ApprovalQueue.consume(req_id) is True
+    assert ApprovalQueue.get_status(req_id) == "CONSUMED"
+    assert ApprovalQueue.consume(req_id) is False
+    assert ApprovalQueue.get_status(req_id) == "CONSUMED"
+    assert _events_for(req_id).count("CONSUMED") == 1
+
+
+def test_consume_on_pending_or_rejected_returns_false() -> None:
+    pending_id = ApprovalQueue.request_approval(
+        "consume_pending",
+        "execute_command",
+        {"command": "echo pending"},
+    )
+    assert ApprovalQueue.consume(pending_id) is False
+    assert ApprovalQueue.get_status(pending_id) == "PENDING"
+
+    rejected_id = ApprovalQueue.request_approval(
+        "consume_rejected",
+        "execute_command",
+        {"command": "echo rejected"},
+    )
+    ApprovalQueue.resolve(rejected_id, "REJECTED", principal=_ADMIN)
+    assert ApprovalQueue.consume(rejected_id) is False
+    assert ApprovalQueue.get_status(rejected_id) == "REJECTED"
+
+
+def test_gate_tool_after_consumed_creates_new_pending() -> None:
+    agent_id = "gate_consumed_reuse"
+    payload = {"command": "echo reuse"}
+    first = json.loads(gate_tool(agent_id, "execute_command", payload) or "")
+    assert first["status"] == "PENDING_APPROVAL"
+    ApprovalQueue.resolve(first["request_id"], "APPROVED", principal=_ADMIN)
+    assert gate_tool(agent_id, "execute_command", payload) is None
+    second = json.loads(gate_tool(agent_id, "execute_command", payload) or "")
+    assert second["status"] == "PENDING_APPROVAL"
+    assert second["request_id"] != first["request_id"]
+    assert ApprovalQueue.get_status(first["request_id"]) == "CONSUMED"

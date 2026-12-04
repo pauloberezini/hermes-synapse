@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Approvals
+- Approvals are now strictly single-use.
+
 ### ⏰ Timers
 - Pause/resume keeps cron and interval triggers (next fire from the trigger). One-shot and alarm jobs still shift by remaining time: pausing an alarm delays it by the pause duration.
 
