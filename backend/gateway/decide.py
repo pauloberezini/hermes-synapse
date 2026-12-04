@@ -165,7 +165,7 @@ def decide(
             effect="deny",
             request_id=request_id,
             status=waited,
-            error=error or f"Human rejected {action_name}.",
+            error=f"Human rejected {action_name}.",
             body=body,
         )
     if waited == "CANCELLED":
