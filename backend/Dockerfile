@@ -23,23 +23,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Layer cache: lock + metadata before source.
-COPY backend/pyproject.toml backend/uv.lock /app/
-RUN uv sync --frozen --no-dev --group postgres --no-install-project
-
-# Copy source code and environment configuration
-COPY backend/ /app/backend/
-COPY scripts/ /app/scripts/
-COPY hermes_sdk/ /app/hermes_sdk/
-COPY hermes_audit_verify.py /app/hermes_audit_verify.py
-
+# Create the runtime user before the venv so uv sync can run as uid 10001.
+# chown the empty /app directory only (not -R) so hermes can write .venv.
 RUN groupadd --gid 10001 hermes \
     && useradd --uid 10001 --gid hermes --create-home --home-dir /home/hermes hermes \
-    && mkdir -p /app/backend/data \
-    && touch /app/backend/data/.keep \
-    && chown -R hermes:hermes /app /home/hermes
+    && chown hermes:hermes /app
 
+COPY --chown=hermes:hermes backend/pyproject.toml backend/uv.lock /app/
 USER hermes
+RUN uv sync --frozen --no-dev --group postgres --no-install-project
+
+COPY --chown=hermes:hermes backend/ /app/backend/
+COPY --chown=hermes:hermes scripts/ /app/scripts/
+COPY --chown=hermes:hermes hermes_sdk/ /app/hermes_sdk/
+COPY --chown=hermes:hermes hermes_audit_verify.py /app/hermes_audit_verify.py
+
+RUN mkdir -p /app/backend/data \
+    && touch /app/backend/data/.keep
 
 EXPOSE 8000
 

@@ -39,7 +39,7 @@ This starts the **dev-only** stack (do not use for a pilot):
 
 Pilot / shared host: `docker compose up` (requires `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, `JWT_SECRET`). See `docs/guide/getting-started.md`.
 
-Backend Python deps come from `backend/uv.lock` (`uv sync --frozen` in the production image; `uv sync --dev --group postgres` for local pytest). CI compares the image freeze to the lock. Bump with `cd backend && uv lock --upgrade-package <name>` and commit `uv.lock`. `backend/constraints.txt` is only for `Dockerfile.dev`.
+Backend Python deps come from `backend/uv.lock` (`uv sync --frozen` in the production image; `uv sync --dev --group postgres` for local pytest). CI compares the image freeze to the lock. Bump with `cd backend && uv lock --upgrade-package <name>` and commit `uv.lock`. `backend/constraints.txt` is only for `Dockerfile.dev`. OpenTelemetry is not part of the production image.
 
 ### 4. Verify Everything Works
 

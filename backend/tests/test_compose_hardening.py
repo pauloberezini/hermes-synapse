@@ -54,11 +54,19 @@ def test_prod_dockerfiles_define_non_root_user():
     assert "USER hermes" in backend
     assert "useradd --uid 10001" in backend
     assert "pytest" not in backend
-    assert "COPY hermes_sdk/" in backend
+    assert "COPY --chown=hermes:hermes hermes_sdk/" in backend
     assert "USER nginx" in frontend
     assert "EXPOSE 8080" in frontend
     assert "USER sandbox" in sandbox
     assert "useradd --uid 10002" in sandbox
+
+
+def test_prod_dockerfile_does_not_chown_the_app_tree():
+    backend = (ROOT / "backend/Dockerfile").read_text()
+    assert "chown -R hermes:hermes /app" not in backend
+    assert "COPY --chown=hermes:hermes" in backend
+    assert "USER hermes" in backend
+    assert "useradd --uid 10001" in backend
 
 
 def test_env_example_does_not_ship_default_secrets():

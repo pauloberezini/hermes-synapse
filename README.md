@@ -423,7 +423,7 @@ cd backend
 uv lock --upgrade-package fastapi   # then commit uv.lock
 ```
 
-`backend/constraints.txt` is only for `backend/Dockerfile.dev` (OTel pins). Do not `pip install` unpinned specs into the production image.
+`backend/constraints.txt` is only for `backend/Dockerfile.dev` (OTel pins). OpenTelemetry is not imported by backend runtime code and is not installed in the production image. Do not `pip install` unpinned specs into the production image.
 
 ## Contributing
 
