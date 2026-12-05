@@ -14,6 +14,43 @@ from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger("hermes.database")
 
+
+class DatabaseUnavailable(Exception):
+    """Database cannot be reached. HTTP/WS layers must fail closed (503 / deny)."""
+
+
+_CONNECTIVITY_NEEDLES = (
+    "could not connect",
+    "connection refused",
+    "connection timed out",
+    "timeout expired",
+    "server closed the connection",
+    "connection reset",
+    "paused",
+    "the database system is",
+    "remaining connection slots",
+    "ssl syscall",
+    "could not translate host",
+    "name or service not known",
+    "network is unreachable",
+    "temporarily down",
+    "connection not open",
+    "could not connect to server",
+)
+
+
+def is_connectivity_error(exc: BaseException) -> bool:
+    """True for connection/timeout failures, not for SQL constraint or syntax errors."""
+    if isinstance(exc, DatabaseUnavailable):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    orig = getattr(exc, "orig", None)
+    if orig is not None and orig is not exc and is_connectivity_error(orig):
+        return True
+    text = str(exc).lower()
+    return any(needle in text for needle in _CONNECTIVITY_NEEDLES)
+
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "hermes.db")
 os.makedirs(DB_DIR, exist_ok=True)
@@ -535,31 +572,65 @@ def install_approval_decisions_postgres(cursor) -> None:
 # ---------------------------------------------------------------------------
 
 def _execute(sql: str, params: tuple = ()) -> list:
-    backend = _get_backend()
-    sql_translated = backend.translate_placeholder(sql)
-    with backend.connect() as conn:
-        cur = conn.cursor()
-        if params:
-            cur.execute(sql_translated, params)
-        else:
-            cur.execute(sql_translated)
-        conn.commit()
-        try:
-            return cur.fetchall()
-        except Exception:
-            return []
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    try:
+        backend = _get_backend()
+        sql_translated = backend.translate_placeholder(sql)
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            if params:
+                cur.execute(sql_translated, params)
+            else:
+                cur.execute(sql_translated)
+            conn.commit()
+            try:
+                return cur.fetchall()
+            except Exception:
+                return []
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        if is_connectivity_error(exc):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from exc
+        raise
 
 
 def _executemany(sql: str, params_list: list) -> None:
-    backend = _get_backend()
-    sql_translated = backend.translate_placeholder(sql)
-    with backend.connect() as conn:
-        cur = conn.cursor()
-        cur.executemany(sql_translated, params_list)
-        conn.commit()
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    try:
+        backend = _get_backend()
+        sql_translated = backend.translate_placeholder(sql)
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            cur.executemany(sql_translated, params_list)
+            conn.commit()
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        if is_connectivity_error(exc):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from exc
+        raise
 
 
 def _lastrowid(sql: str, params: tuple = ()) -> Optional[int]:
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    try:
+        return _lastrowid_inner(sql, params)
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        if is_connectivity_error(exc):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from exc
+        raise
+
+
+def _lastrowid_inner(sql: str, params: tuple = ()) -> Optional[int]:
     backend = _get_backend()
     sql_translated = backend.translate_placeholder(sql)
     if isinstance(backend, PostgresBackend):
@@ -588,16 +659,26 @@ def _lastrowid(sql: str, params: tuple = ()) -> Optional[int]:
 
 
 def _rowcount(sql: str, params: tuple = ()) -> int:
-    backend = _get_backend()
-    sql_translated = backend.translate_placeholder(sql)
-    with backend.connect() as conn:
-        cur = conn.cursor()
-        if params:
-            cur.execute(sql_translated, params)
-        else:
-            cur.execute(sql_translated)
-        conn.commit()
-        return cur.rowcount
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    try:
+        backend = _get_backend()
+        sql_translated = backend.translate_placeholder(sql)
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            if params:
+                cur.execute(sql_translated, params)
+            else:
+                cur.execute(sql_translated)
+            conn.commit()
+            return cur.rowcount
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        if is_connectivity_error(exc):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from exc
+        raise
 
 # ---------------------------------------------------------------------------
 # Pluggable schema creation & migrations
@@ -1826,7 +1907,12 @@ def get_chat_history(session_id: str, limit: int = 20) -> List[Dict[str, Any]]:
                     "timestamp": r[4] if len(r) > 4 else None
                 })
         return result
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
+        if is_connectivity_error(e):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from e
         logger.error(f"Error retrieving chat history: {e}")
         return []
 

@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from urllib.parse import quote
 
 import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from backend.gateway.token import MIN_TOKEN_LEN, PATH
 from backend.main import app
@@ -32,9 +38,19 @@ PAUSE_S = 6.0
 DEADLINE_ENV = "1.2"
 DEADLINE_BUDGET_S = 1.7
 COOLDOWN_ENV = "1"
-# Cap must stay below DEADLINE_ENV so an untripped breaker still fails this test.
-# 0.5s is well under 1.2s and above CI TestClient/request noise that tripped 0.1s.
-INSTANT_DENY_S = 0.5
+# Cap is a fraction of HERMES_GATEWAY_DB_DEADLINE_S so an untripped breaker
+# still fails this test, while staying above CI TestClient/request noise.
+INSTANT_DENY_S = 0.4 * float(DEADLINE_ENV)
+AUTH_DOWN_BUDGET_S = float(DEADLINE_ENV) + 0.8
+MESH_PEER = {
+    "node_id": "db-down-peer",
+    "endpoint_url": "http://127.0.0.1:9",
+    "display_name": "db-down",
+    "capabilities": ["db-down-probe"],
+    "status": "online",
+}
+TASK_BODY = {"title": "db-down-task", "description": "should-not-write"}
+_JWT_SECRET = "db-down-jwt-secret"
 
 
 def _client(token: str | None = CANARY) -> TestClient:
@@ -794,3 +810,219 @@ def test_executor_reset_queued_requests_are_200_deny(monkeypatch):
     finally:
         release.set()
         server.should_exit = True
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sign_jwt(payload: dict, secret: str) -> str:
+    header_b64 = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload_b64 = _b64url(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(
+        secret.encode("utf-8"),
+        f"{header_b64}.{payload_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url(sig)}"
+
+
+def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    from backend.auth import ensure_user
+
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    sub = f"db-down-{role}"
+    ensure_user(sub, role=role, email=f"{sub}@example.test")
+    now = int(time.time())
+    return _sign_jwt({"sub": sub, "roles": [role], "exp": now + 3600}, _JWT_SECRET)
+
+
+def _session_client(token: str) -> TestClient:
+    return TestClient(
+        app,
+        headers={"Authorization": f"Bearer {token}"},
+        client=("127.0.0.1", 50000),
+    )
+
+
+def _arm_db_deadline(monkeypatch):
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", DEADLINE_ENV)
+    monkeypatch.setenv("HERMES_DB_DOWN_COOLDOWN_S", COOLDOWN_ENV)
+
+
+def _assert_db_unavailable(resp):
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body.get("detail") == "database unavailable", body
+    text = resp.text.lower()
+    assert "role" not in text
+    assert "admin" not in text
+    assert "editor" not in text
+    assert "viewer" not in text
+    assert "forbidden" not in text
+    assert resp.headers.get("retry-after")
+
+
+def test_admin_mesh_register_is_503_when_db_connect_raises(monkeypatch):
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    _cut_sqlite(monkeypatch)
+
+    t0 = time.monotonic()
+    resp = client.post("/api/mesh/peers/register", json=MESH_PEER)
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+
+
+def test_editor_gated_write_is_503_not_role_403_when_db_down(monkeypatch):
+    token = _jwt_for("editor", monkeypatch)
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    _cut_sqlite(monkeypatch)
+
+    t0 = time.monotonic()
+    resp = client.post("/api/tasks", json=TASK_BODY)
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+
+
+def test_viewer_gated_write_is_503_not_role_403_when_db_down(monkeypatch):
+    token = _jwt_for("viewer", monkeypatch)
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    _cut_sqlite(monkeypatch)
+
+    t0 = time.monotonic()
+    resp = client.post("/api/tasks", json=TASK_BODY)
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+
+
+def test_authenticated_read_is_503_when_db_down(monkeypatch):
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    _cut_sqlite(monkeypatch)
+
+    t0 = time.monotonic()
+    resp = client.get("/api/config")
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+    assert "system_prompt" not in resp.text
+    assert "model" not in resp.text.lower() or "database unavailable" in resp.text.lower()
+
+
+def test_paused_db_auth_lookups_finish_within_deadline(monkeypatch):
+    from backend import database
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _blocking_connect(PAUSE_S))
+    monkeypatch.setattr(database, "_get_conn", lambda *_a, **_k: (_ for _ in ()).throw(
+        sqlite3.OperationalError("paused")
+    ))
+    client = _session_client(token)
+
+    t0 = time.monotonic()
+    resp = client.post("/api/mesh/peers/register", json=MESH_PEER)
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+
+
+def test_ws_handshake_denies_when_db_down(monkeypatch):
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = TestClient(app)
+    _cut_sqlite(monkeypatch)
+
+    t0 = time.monotonic()
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/api/ws?token={quote(token, safe='')}") as ws:
+            msg = ws.receive_json()
+            pytest.fail(f"websocket allowed through while db down: {msg}")
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+
+
+def test_auth_503_recovers_without_restart(monkeypatch):
+    from backend import database
+    from backend.auth import create_session
+
+    blocked = {"on": True}
+    original_connect = database.SQLiteBackend.connect
+    original_get_conn = database._get_conn
+
+    def _connect(self):
+        if blocked["on"]:
+            raise sqlite3.OperationalError("paused")
+        return original_connect(self)
+
+    def _get_conn():
+        if blocked["on"]:
+            raise sqlite3.OperationalError("paused")
+        return original_get_conn()
+
+    token = create_session()
+    viewer = _jwt_for("viewer", monkeypatch)
+    _arm_db_deadline(monkeypatch)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _connect)
+    monkeypatch.setattr(database, "_get_conn", _get_conn)
+    admin_client = _session_client(token)
+    viewer_client = _session_client(viewer)
+
+    down = admin_client.post("/api/mesh/peers/register", json=MESH_PEER)
+    _assert_db_unavailable(down)
+    read_down = admin_client.get("/api/config")
+    _assert_db_unavailable(read_down)
+    viewer_down = viewer_client.post("/api/tasks", json=TASK_BODY)
+    _assert_db_unavailable(viewer_down)
+
+    blocked["on"] = False
+    time.sleep(1.2)
+    from backend.database import reset_db_guard_for_tests
+    reset_db_guard_for_tests()
+
+    read_up = admin_client.get("/api/config")
+    assert read_up.status_code == 200, read_up.text
+    assert "system_prompt" in read_up.json()
+    reg = admin_client.post("/api/mesh/peers/register", json=MESH_PEER)
+    assert reg.status_code == 200, reg.text
+    viewer_up = viewer_client.post("/api/tasks", json=TASK_BODY)
+    assert viewer_up.status_code == 403, viewer_up.text
+    assert "role" in viewer_up.text.lower()
+
+
+def test_db_down_never_allows_mesh_or_tasks(monkeypatch):
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    _cut_sqlite(monkeypatch)
+
+    register = client.post("/api/mesh/peers/register", json=MESH_PEER)
+    dispatch = client.post("/api/mesh/dispatch", json={
+        "task_id": "t1",
+        "requester_node_id": "local",
+        "target_node_id": "db-down-peer",
+        "action": "search",
+        "input_data": {},
+    })
+    tasks = client.post("/api/tasks", json=TASK_BODY)
+    config = client.get("/api/config")
+    for resp in (register, dispatch, tasks, config):
+        assert resp.status_code not in (200, 201)
+        _assert_db_unavailable(resp)

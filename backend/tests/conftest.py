@@ -65,15 +65,15 @@ def clean_test_database():
 
     _assert_test_db_isolation()
 
+    try:
+        db_mod.reset_db_guard_for_tests()
+    except Exception:
+        pass
     db_mod.init_db()
     try:
         from backend.auth import _role_cache, init_authz_provider
         _role_cache.clear()
         init_authz_provider()
-    except Exception:
-        pass
-    try:
-        db_mod.reset_db_guard_for_tests()
     except Exception:
         pass
     try:
@@ -92,7 +92,7 @@ def clean_test_database():
                 cur.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             except Exception:
                 pass
-        for table in ["app_settings", "tasks", "subagent_memory", "session_metadata", "rss_feed_items", "graph_nodes", "graph_edges", "messages", "market_activity", "distilled_skills", "subagents", "approval_evidence", "approval_requests", "approval_decisions", "decision_log_checkpoints", "auth_sessions", "auth_otp", "users"]:
+        for table in ["app_settings", "tasks", "subagent_memory", "session_metadata", "rss_feed_items", "graph_nodes", "graph_edges", "messages", "market_activity", "distilled_skills", "subagents", "approval_evidence", "approval_requests", "approval_decisions", "decision_log_checkpoints", "auth_sessions", "auth_otp", "users", "mesh_nodes", "mesh_rfps"]:
             try:
                 cur.execute(f"DELETE FROM {table}")
             except Exception:

@@ -47,6 +47,9 @@ class AgentMeshRouter:
 
     def register_peer(self, peer: MeshPeerManifest) -> MeshPeerManifest:
         """Registers or updates a peer agent node in the distributed mesh network database."""
+        from backend.database import DatabaseUnavailable, db_is_down
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
         peer.last_seen = time.time()
         # Use INSERT OR REPLACE semantics compatible with our DB abstraction
         _execute(
@@ -78,6 +81,9 @@ class AgentMeshRouter:
 
     def list_peers(self, active_only: bool = True) -> List[MeshPeerManifest]:
         """Lists registered peers across the cluster. Drops peers inactive for more than 5 minutes if active_only."""
+        from backend.database import DatabaseUnavailable, db_is_down
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
         now = time.time()
         rows = _execute("SELECT * FROM mesh_nodes")
         
@@ -143,6 +149,9 @@ class AgentMeshRouter:
         Dispatches an inter-agent task to a peer node in the mesh.
         Returns execution result or handoff confirmation.
         """
+        from backend.database import DatabaseUnavailable, db_is_down
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
         peer = self.get_peer(payload.target_node_id)
         if not peer:
             return {

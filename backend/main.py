@@ -239,8 +239,14 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-from backend.auth import validate_session
+from backend.auth import authenticate_request, database_unavailable_response
+from backend.database import DatabaseUnavailable, db_is_down
 from fastapi.responses import JSONResponse
+
+@app.exception_handler(DatabaseUnavailable)
+async def database_unavailable_handler(request: Request, exc: DatabaseUnavailable):
+    return database_unavailable_response()
+
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
@@ -267,14 +273,17 @@ async def auth_middleware(request: Request, call_next):
         return JSONResponse(status_code=401, content={"detail": "Unauthorized: Missing or invalid token"})
         
     token = auth_header.split(" ")[1]
-    if not validate_session(token):
-        return JSONResponse(status_code=401, content={"detail": "Unauthorized: Session expired or invalid"})
-
+    if db_is_down():
+        return database_unavailable_response()
     try:
-        from backend.identity import principal_from_token
-        request.state.principal = principal_from_token(token)
-    except Exception:
-        pass
+        from backend.db_guard import await_with_db_deadline
+        ok, principal = await await_with_db_deadline(authenticate_request, token)
+    except DatabaseUnavailable:
+        return database_unavailable_response()
+    if not ok:
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized: Session expired or invalid"})
+    if principal is not None:
+        request.state.principal = principal
 
     return await call_next(request)
 
@@ -284,10 +293,15 @@ app.include_router(gateway_hook_router)
 
 def _require_rbac_role(request: Request, role: str, detail: str) -> None:
     from backend.auth import check_rbac_permission
+    from backend.database import DatabaseUnavailable, db_is_down
 
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
     auth_header = request.headers.get("Authorization") or ""
     token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
     if not check_rbac_permission(token, role):
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
         raise HTTPException(status_code=403, detail=detail)
 
 @app.post("/api/auth/request-code")
@@ -419,6 +433,8 @@ async def set_user_role_api(user_id: str, payload: UserRoleUpdate, request: Requ
     actor = "unknown"
     try:
         actor = current_principal(request).subject
+    except DatabaseUnavailable:
+        raise
     except Exception:
         pass
     if not check_rbac_permission(token, "admin"):
@@ -2379,10 +2395,24 @@ WS_CLIENT_MESSAGE_ROLES = {
 @app.websocket("/api/ws")
 async def websocket_endpoint(websocket: WebSocket):
     token = websocket.query_params.get("token")
-    from backend.auth import check_rbac_permission, validate_session
-    if not token or not validate_session(token):
+    from backend.auth import authenticate_request, check_rbac_permission
+    from backend.database import DatabaseUnavailable, db_is_down
+    from backend.db_guard import await_with_db_deadline
+
+    async def _deny_ws(*, policy: bool = False):
         await websocket.accept()
-        await websocket.close(code=1008)
+        await websocket.close(code=1008 if policy else 1013)
+
+    if not token:
+        await _deny_ws(policy=True)
+        return
+    try:
+        ok, _principal = await await_with_db_deadline(authenticate_request, token)
+    except DatabaseUnavailable:
+        await _deny_ws()
+        return
+    if not ok:
+        await _deny_ws(policy=True)
         return
 
     await manager.connect(websocket)
@@ -2392,7 +2422,14 @@ async def websocket_endpoint(websocket: WebSocket):
         from backend.websocket_manager import json_serial
         import json
 
-        history = get_chat_history("dashboard")
+        if db_is_down():
+            await websocket.close(code=1013)
+            return
+        try:
+            history = get_chat_history("dashboard")
+        except DatabaseUnavailable:
+            await websocket.close(code=1013)
+            return
         init_payload = {
             "type": "init",
             "config": {
@@ -2417,7 +2454,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 required_role = WS_CLIENT_MESSAGE_ROLES.get(msg_type)
                 if required_role is None:
                     continue
-                if not check_rbac_permission(token, required_role):
+                try:
+                    allowed = check_rbac_permission(token, required_role)
+                except DatabaseUnavailable:
+                    await websocket.close(code=1013)
+                    return
+                if not allowed:
                     await websocket.send_text(json.dumps({
                         "type": "error",
                         "code": "forbidden",

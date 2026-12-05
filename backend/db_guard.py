@@ -162,6 +162,32 @@ def _status_lock_for_loop() -> asyncio.Lock:
     return _status_lock
 
 
+async def await_with_db_deadline(fn, /, *args):
+    """Run sync DB-backed work off the event loop; fail closed on timeout or a dead pool."""
+    from backend.database import DatabaseUnavailable, db_is_down, mark_db_down
+
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(get_gateway_db_executor(), fn, *args),
+            timeout=gateway_db_deadline_s(),
+        )
+    except asyncio.TimeoutError as exc:
+        logger.warning("database lookup deadline exceeded")
+        mark_db_down()
+        raise DatabaseUnavailable("database unavailable") from exc
+    except ExecutorFull as exc:
+        raise DatabaseUnavailable("database unavailable") from exc
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "shutdown" in msg or "broken" in msg or "executor" in msg:
+            logger.warning("database lookup executor reset (%s)", type(exc).__name__)
+            raise DatabaseUnavailable("database unavailable") from exc
+        raise
+
+
 async def cached_status_ping() -> bool:
     """Single-flight ping with a short TTL so parallel /api/status share one probe."""
     global _status_cached_at, _status_cached_ok
