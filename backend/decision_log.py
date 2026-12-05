@@ -44,6 +44,14 @@ def mask_chain_text(text: str) -> str:
         return text or ""
     return _EMAIL_RE.sub(lambda m: chain_subject(m.group(0)), str(text))
 
+
+def _mask_chain_field(value: str) -> str:
+    """mask_chain_text then PIIGuard. Safe for hashed free-text columns."""
+    from backend.governance import PIIGuard
+
+    clean, _counts = PIIGuard.mask_pii(mask_chain_text(str(value or "")))
+    return clean
+
 # Hashed body. seq and entry_hash are excluded so the digest can be checked.
 _HASH_FIELDS = (
     "tenant_id",
@@ -200,8 +208,6 @@ def append(
     Raises:
         sqlite3.IntegrityError: if a trigger rejects the write.
     """
-    from backend.governance import PIIGuard
-
     if isinstance(actor, Principal):
         actor_subject = actor.subject
         roles = list(actor.roles)
@@ -218,14 +224,17 @@ def append(
         else:
             method = auth_method
     actor_subject = chain_subject(actor_subject)
-    clean_reason, _counts = PIIGuard.mask_pii(mask_chain_text(reason or ""))
+    method = _mask_chain_field(method)
+    action_name = _mask_chain_field(action_name)
+    clean_reason = _mask_chain_field(reason or "")
+    roles_json = _mask_chain_field(canonical_json(roles))
 
     row: dict[str, Any] = {
         "tenant_id": tenant_id,
         "request_id": int(request_id),
         "event": event,
         "actor_subject": actor_subject,
-        "actor_roles": canonical_json(roles),
+        "actor_roles": roles_json,
         "auth_method": method,
         "action_name": action_name,
         "payload_hash": sha256_hex(canonical_json(payload or {})),

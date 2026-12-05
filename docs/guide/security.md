@@ -83,6 +83,8 @@ Limits:
 
 `approval_decisions` is a per-tenant chain (`backend/decision_log.py`). Each `entry_hash` covers tenant, request, event, actor, roles, auth method, action, `payload_hash`, `bundle_hash`, reason, timestamp, and `prev_hash`. Genesis `prev_hash` is 64 zeros.
 
+Actor identifiers and free text are masked **before** hashing (`backend/decision_log.py`: `chain_subject`, `mask_chain_text`, then `PIIGuard`). Email-like values in `actor_subject`, `action_name`, `reason`, `auth_method`, and `actor_roles` look like `o***@domain`. `tenant_id` is not masked. Existing rows are not rewritten. Exports and the signed bundle show the stored (masked) values.
+
 SQLite and Postgres triggers abort `UPDATE`/`DELETE` on `approval_decisions` and `UPDATE` on `approval_evidence` (`backend/database.py`). `DELETE` on evidence is allowed so a request can cascade. `/decisions/verify` then reports `evidence missing`.
 
 <figure class="shot">

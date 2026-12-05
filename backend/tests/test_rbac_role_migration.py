@@ -87,6 +87,11 @@ def _migration_audit_count() -> int:
     return int(rows[0][0]) if rows else 0
 
 
+def _chain_len() -> int:
+    rows = db_mod._execute("SELECT COUNT(*) FROM approval_decisions")
+    return int(rows[0][0]) if rows else 0
+
+
 def test_mask_email_never_emits_full_address():
     assert mask_email("jane@example.com") == "j***@example.com"
     assert "jane" not in mask_email("jane@example.com")
@@ -215,6 +220,42 @@ def test_promote_demote_promote_writes_three_rows_remigration_writes_zero(monkey
         "SELECT event, action_name, reason FROM approval_decisions WHERE event = 'ROLE_CHANGED' ORDER BY seq"
     )
     assert len(later) == after
+    assert verify_chain().ok
+
+
+def test_flagged_restart_creates_missing_session_subject_as_viewer(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.auth import _MIGRATION_FLAG, create_session, get_user_roles
+    from backend.main import app
+
+    owner = "owner-flagged@example.test"
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM auth_sessions")
+    db_mod._execute("DELETE FROM approval_decisions")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    assert db_mod.get_setting(_MIGRATION_FLAG) == "1"
+    assert (db_mod.get_user(owner) or {}).get("role") == "admin"
+    now = int(time.time())
+    db_mod.upsert_auth_session("cc" * 32, "orphan-sess", "admin", now, now + 3600, now)
+    assert db_mod.get_user("orphan-sess") is None
+    before = _chain_len()
+    migrate_user_roles()
+    row = db_mod.get_user("orphan-sess") or {}
+    assert row.get("role") == "viewer"
+    assert _chain_len() == before
+    token = create_session(subject="orphan-sess")
+    assert get_user_roles(token) == ["viewer"]
+    resp = TestClient(app, headers={"Authorization": f"Bearer {token}"}).post(
+        "/api/governance/audit/key"
+    )
+    assert resp.status_code == 403
+    migrate_user_roles()
+    migrate_user_roles()
+    assert (db_mod.get_user("orphan-sess") or {}).get("role") == "viewer"
+    assert _chain_len() == before
     assert verify_chain().ok
 
 

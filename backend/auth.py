@@ -848,10 +848,12 @@ def migrate_user_roles() -> None:
     now = int(time.time())
     from backend.decision_log import chain_subject
 
+    already = get_setting(_MIGRATION_FLAG) == "1"
+    seed_role = "viewer" if already else "admin"
     for subject, created_at in list_auth_session_subjects():
         if get_user(subject) is None:
-            # ponytail: pre-users-table OTP sessions were implicit admin
-            upsert_user(subject, email=None, role="admin", created_at=int(created_at or now))
+            # ponytail: first migration only treats missing session subjects as implicit admin
+            upsert_user(subject, email=None, role=seed_role, created_at=int(created_at or now))
             logger.info(
                 "rbac migrate: created user_id=%s from auth_sessions",
                 chain_subject(str(subject)),
@@ -871,7 +873,6 @@ def migrate_user_roles() -> None:
         owner = min(users, key=lambda u: (int(u.get("created_at") or 0), str(u.get("id") or "")))
         owner_id = owner.get("id")
 
-    already = get_setting(_MIGRATION_FLAG) == "1"
     if already:
         warn_if_owner_unpinned()
         return

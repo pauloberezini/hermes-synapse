@@ -558,3 +558,51 @@ def test_live_subject_matches_chain_only_when_masked() -> None:
     assert stored != live
     assert stored == mask_email(live)
     assert dl.chain_subject(live) == stored
+
+
+def test_append_masks_email_in_action_name() -> None:
+    from backend.auth import mask_email
+
+    email = "tool-user@example.test"
+    dl.append(
+        "REQUESTED",
+        request_id=44,
+        actor="agent:gw",
+        action_name=f"mcp__svc__mail {email}",
+        payload={},
+        bundle_hash=None,
+        reason="ok",
+    )
+    row = dl.history(44)[0]
+    assert email not in row["action_name"]
+    assert mask_email(email) in row["action_name"]
+    assert email not in _row_blob(row)
+    result = dl.verify()
+    assert result.ok, result.error
+
+
+def test_append_masks_email_in_remaining_free_text_fields() -> None:
+    from backend.auth import mask_email
+
+    email = "free-text@example.test"
+    principal = Principal(subject="alice", roles=("admin",), auth_method=f"otp+{email}")
+    dl.append(
+        "HOOK",
+        request_id=45,
+        actor=principal,
+        action_name="execute_command",
+        payload={},
+        bundle_hash=None,
+        reason=f"note {email}",
+        auth_method=f"otp+{email}",
+        actor_roles=["admin", email],
+    )
+    row = dl.history(45)[0]
+    blob = _row_blob(row)
+    assert email not in blob
+    assert mask_email(email) in blob
+    assert email not in (row.get("auth_method") or "")
+    assert email not in (row.get("actor_roles") or "")
+    assert email not in (row.get("reason") or "")
+    result = dl.verify()
+    assert result.ok, result.error
