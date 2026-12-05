@@ -110,13 +110,130 @@ def test_stale_backend_cannot_retrip_after_swap(monkeypatch):
 
 
 def test_successful_query_clears_down_so_status_agrees():
+    from backend import db_guard
+
+    database.reset_db_breaker_for_tests()
+    database._set_backend_for_tests(database.SQLiteBackend())
+    database.init_db()
+    database.mark_db_down()
+    db_guard._status_cached_at = time.monotonic()
+    db_guard._status_cached_ok = False
+    gen = database.db_guard_generation()
+    with database._get_backend().connect() as conn:
+        conn.execute("SELECT 1")
+    assert database.db_is_down() is False
+    assert database.db_guard_generation() != gen
+    assert db_guard._status_cached_at == 0.0
+
+
+def test_stale_success_does_not_clear_newer_outage():
+    database.reset_db_breaker_for_tests()
+    gen = database.db_guard_generation()
+    database.mark_db_down()
+    assert database.db_is_down() is True
+    database.mark_db_up(gen=gen)
+    assert database.db_is_down() is True
+
+
+def test_probe_query_canceled_does_not_trip_breaker(monkeypatch):
+    class QueryCanceled(Exception):
+        pass
+
+    database.reset_db_breaker_for_tests()
+
+    def _canceled():
+        return False, QueryCanceled("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(database, "_probe_select_1", _canceled)
+    assert database.ping_db() is True
+    assert database.db_is_down() is False
+
+
+def test_text_only_connection_refused_requires_probe(monkeypatch):
+    database.reset_db_breaker_for_tests()
+    database._set_backend_for_tests(database.SQLiteBackend())
+    monkeypatch.setattr(database, "_probe_select_1", lambda: (True, None))
+    tripped = database.note_connectivity_failure(RuntimeError("user said connection refused"))
+    assert tripped is False
+    assert database.db_is_down() is False
+
+
+def test_deadline_timeout_does_not_block_on_probe(monkeypatch):
+    database.reset_db_breaker_for_tests()
+
+    def _slow():
+        time.sleep(0.5)
+        return False, OSError("could not connect to server")
+
+    monkeypatch.setattr(database, "_probe_select_1", _slow)
+    t0 = time.monotonic()
+    database.note_deadline_timeout()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.3, elapsed
+
+
+def test_deadline_probe_after_reset_does_not_trip(monkeypatch):
+    database.reset_db_breaker_for_tests()
+    started = threading.Event()
+
+    def _slow():
+        started.set()
+        time.sleep(0.25)
+        return False, OSError("could not connect to server")
+
+    monkeypatch.setattr(database, "_probe_select_1", _slow)
+    database.note_deadline_timeout()
+    assert started.wait(1)
+    database.reset_db_breaker_for_tests()
+    time.sleep(0.4)
+    assert database.db_is_down() is False
+
+
+def test_stale_status_ping_does_not_overwrite_recovery():
+    from backend import db_guard
+
+    database.reset_db_breaker_for_tests()
+    stale_gen = database.db_guard_generation()
     database.mark_db_down()
     database.mark_db_up()
-    assert database.db_is_down() is False
-    from backend.db_guard import _status_cached_ok, _status_cached_at
+    db_guard._status_cached_at = time.monotonic()
+    db_guard._status_cached_ok = True
+    db_guard._apply_status_ping_result(False, stale_gen)
+    assert db_guard._status_cached_ok is True
 
-    assert _status_cached_at == 0.0
-    assert _status_cached_ok is False
+
+def test_dispose_threads_are_pruned():
+    database._dispose_threads.clear()
+    dead = threading.Thread(target=lambda: None, daemon=True)
+    dead.start()
+    dead.join()
+    database._dispose_threads.append(dead)
+    database.invalidate_db_pool()
+    assert all(t is not dead for t in database._dispose_threads)
+
+
+def test_unpooled_psycopg3_conninfo_includes_tcp_user_timeout(monkeypatch):
+    captured: dict = {}
+
+    class _FakePsycopg:
+        @staticmethod
+        def connect(dsn, **kwargs):
+            captured["dsn"] = dsn
+            captured["kwargs"] = kwargs
+            raise RuntimeError("captured")
+
+    monkeypatch.setitem(__import__("sys").modules, "psycopg", _FakePsycopg)
+
+    def _no_psycopg2(*_a, **_k):
+        raise ImportError("forced")
+
+    monkeypatch.setattr("psycopg2.connect", _no_psycopg2)
+    with pytest.raises(RuntimeError, match="captured"):
+        database._unpooled_pg_connect(
+            "postgresql://hermes:hermes@127.0.0.1/hermes",
+            {"connect_timeout": 2, "options": "-c statement_timeout=500", "tcp_user_timeout": 2000},
+        )
+    assert "tcp_user_timeout=2000" in captured["dsn"]
 
 
 def test_small_pool_parallel_writes_do_not_trip_breaker(monkeypatch):

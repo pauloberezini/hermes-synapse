@@ -159,6 +159,20 @@ def clear_status_ping_cache() -> None:
     _status_cached_ok = False
 
 
+def _apply_status_ping_result(ok: bool, gen: int) -> bool:
+    """Cache a ping only if this probe still matches the current breaker generation."""
+    global _status_cached_at, _status_cached_ok
+    from backend.database import db_guard_generation, db_is_down
+
+    if gen != db_guard_generation():
+        if db_is_down():
+            return False
+        return _status_cached_ok if _status_cached_at > 0 else True
+    _status_cached_at = time.monotonic()
+    _status_cached_ok = bool(ok)
+    return _status_cached_ok
+
+
 def _status_lock_for_loop() -> asyncio.Lock:
     global _status_lock, _status_lock_loop
     loop = asyncio.get_running_loop()
@@ -236,6 +250,4 @@ async def cached_status_ping() -> bool:
         except Exception as exc:
             logger.warning("database ping failed (%s)", type(exc).__name__)
             ok = False
-        _status_cached_at = time.monotonic()
-        _status_cached_ok = bool(ok)
-        return _status_cached_ok
+        return _apply_status_ping_result(bool(ok), gen)
