@@ -10,8 +10,8 @@ Builds on `backend/identity.py::Principal` (Phase 1), `risk.policy_version` (Pha
 
 ### 7.1 Current state
 
-- `backend/auth.py` has `ROLE_HIERARCHY` (admin 100 / editor 50 / operator 30 / viewer 10), `get_user_roles`, and `check_rbac_permission`. **No route calls `check_rbac_permission`.** The global middleware only checks that *some* valid session exists.
-- Local OTP sessions are hard-wired to `["admin"]`.
+- `backend/auth.py` has `ROLE_HIERARCHY` (admin 100 / editor 50 / operator 30 / viewer 10), `get_user_roles`, `authorize()`, and `check_rbac_permission`. Mutating routes call `check_rbac_permission`. The global middleware still requires a valid session.
+- Sign-in by code takes its role from the user record. When `HERMES_OWNER_EMAIL` is set, that session is the owner; otherwise the first unpinned OTP user is admin.
 - A plain hierarchy cannot express "may approve but not change policy". Approvers and admins need **separate** permissions, not just a higher number.
 
 ### 7.2 Design: permissions, not levels
@@ -54,7 +54,7 @@ def require(perm: Perm) -> Callable   # FastAPI dependency; 403 {"error":"forbid
 - **No self-approval:** the principal who triggered the turn that produced the request (`approval_requests.requested_by`, set from the chat session principal) cannot resolve it. 403 `self_approval_forbidden`.
 - **CRITICAL** tier needs `approvals:resolve_critical`. Optional `HERMES_CRITICAL_QUORUM=2` requires two distinct approvers. The request stays `PENDING` until the second one, and each approval is logged.
 
-**Single-user local mode (must keep working, for OSS reproducibility):** the OTP session maps to `Principal("local-admin", ("owner",))`. `owner` holds every permission, so solo users see no change. A self-approval of their own chat is allowed only when `auth_method == "otp"` and `HERMES_SOLO_MODE` is unset or 1. Multi-user deployments set `HERMES_SOLO_MODE=0`.
+**Single-user local mode (must keep working, for OSS reproducibility):** sign-in by code is the owner when `HERMES_OWNER_EMAIL` is set, otherwise the first unpinned OTP user. That principal holds admin on a solo install. A self-approval of their own chat is allowed only when `auth_method == "otp"` and `HERMES_SOLO_MODE` is unset or 1. Multi-user deployments set `HERMES_SOLO_MODE=0`.
 
 ### 7.3 Role storage
 
@@ -71,7 +71,7 @@ ALTER TABLE approval_requests ADD COLUMN requested_by TEXT;
 ALTER TABLE approval_requests ADD COLUMN approvals_needed INTEGER DEFAULT 1;
 ```
 
-Effective roles = JWT claim roles ∪ `role_bindings` for (tenant, subject). An operator can therefore grant `approver` without touching the IdP. Role changes append `ROLE_CHANGED` to the decision log.
+Effective roles come from the user record for that subject, not from a JWT roles claim. Planned `role_bindings` can add grants later without the IdP. Role changes append `ROLE_CHANGED` to the decision log.
 
 ### 7.4 Route permission map
 

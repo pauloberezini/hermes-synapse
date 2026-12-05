@@ -272,7 +272,7 @@ python3 scripts/verify_decision_log.py decisions.zip --pin <head_hash>
 
 - Dashboard login is a **6-digit OTP** (5 minute TTL, single use, hashed in the database, 5 failed attempts lock the code out). It is sent on Telegram and, in development, written to `backend/data/.current_otp` (mode `0600`). The plaintext code is not written to logs.
 - Local OTP sessions are stored as SHA-256 token hashes in `auth_sessions` (12h sliding TTL, logout sets `revoked_at`) so they survive restarts and work across replicas.
-- Optional `JWT_SECRET` enables HS256 JWT sessions (`alg=none` is rejected). RBAC roles: admin > editor > operator > viewer. OTP sessions are treated as `local-admin`.
+- Optional `JWT_SECRET` enables HS256 JWT sessions (`alg=none` is rejected). RBAC roles: admin > editor > operator > viewer. Sign-in by code takes its role from the user record; when `HERMES_OWNER_EMAIL` is set, that session is the owner.
 - Decision events record a `Principal` (`subject`, `roles`, `tenant_id`, `auth_method`).
 
 ### Permission intersection and budgets

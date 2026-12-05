@@ -89,7 +89,7 @@ openssl rand -hex 32   # QDRANT_API_KEY
 openssl rand -hex 32   # JWT_SECRET
 ```
 
-Set `HERMES_OWNER_EMAIL` in `.env` **before** upgrading or `docker compose up`. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. If it is unset, the earliest user becomes admin and a startup WARNING names them. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`.
+Set `HERMES_OWNER_EMAIL` in `.env` **before** upgrading or `docker compose up`. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. If it is unset, the earliest user becomes admin and a startup WARNING names them. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Restore admin with `python -m backend.auth set-role <user> admin`.
 
 Paste them into `.env`. Compose interpolation fails if they are **unset**. The backend then refuses known defaults when `ENV=production`.
 

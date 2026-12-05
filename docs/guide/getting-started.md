@@ -28,7 +28,7 @@ openssl rand -hex 32   # QDRANT_API_KEY
 openssl rand -hex 32   # JWT_SECRET
 ```
 
-`HERMES_OWNER_EMAIL=you@example.com` is required so the instance owner is not picked as “the earliest user”. Set it **before** upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`.
+`HERMES_OWNER_EMAIL=you@example.com` is required so the instance owner is not picked as “the earliest user”. Set it **before** upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Restore admin with `python -m backend.auth set-role <user> admin`.
 
 `docker compose up` is the **pilot** stack: it fails fast if those secrets are missing or left as known defaults (`postgres`, `password`, `secret`, …).
 
