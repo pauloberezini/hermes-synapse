@@ -160,14 +160,19 @@ def clear_status_ping_cache() -> None:
 
 
 def _apply_status_ping_result(ok: bool, gen: int) -> bool:
-    """Cache a ping only if this probe still matches the current breaker generation."""
+    """Cache a ping unless a newer outage has opened the breaker.
+
+    A successful ping calls mark_db_up, which advances generation while
+    still up. That is not a stale result: keep the TTL cache.
+    """
     global _status_cached_at, _status_cached_ok
     from backend.database import db_guard_generation, db_is_down
 
     if gen != db_guard_generation():
         if db_is_down():
             return False
-        return _status_cached_ok if _status_cached_at > 0 else True
+        if not ok:
+            return _status_cached_ok if _status_cached_at > 0 else True
     _status_cached_at = time.monotonic()
     _status_cached_ok = bool(ok)
     return _status_cached_ok

@@ -171,6 +171,46 @@ def test_status_reports_db_up_on_sqlite():
     assert data["db"] == "up"
 
 
+def test_repeated_status_within_ttl_hits_db_once(monkeypatch):
+    """Live DB: N public /api/status calls inside the TTL share one ping."""
+    from backend import database
+
+    monkeypatch.setenv("HERMES_STATUS_PING_CACHE_S", "5")
+    original = database._probe_select_1
+    hits = {"n": 0}
+
+    def _count():
+        hits["n"] += 1
+        return original()
+
+    monkeypatch.setattr(database, "_probe_select_1", _count)
+    client = _client(token=None)
+    n = 20
+    for _ in range(n):
+        resp = client.get("/api/status")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["db"] == "up"
+    assert hits["n"] == 1, f"{hits['n']} DB probes for {n} /api/status calls"
+
+
+def test_status_cache_flushes_immediately_after_recovery():
+    """down → up must drop a cached db=down so the next /api/status is up."""
+    from backend import database, db_guard
+
+    client = _client(token=None)
+    assert client.get("/api/status").json()["db"] == "up"
+    database.mark_db_down()
+    db_guard._status_cached_at = time.monotonic()
+    db_guard._status_cached_ok = False
+    with database._get_backend().connect() as conn:
+        conn.execute("SELECT 1")
+    assert database.db_is_down() is False
+    assert db_guard._status_cached_at == 0.0
+    resp = client.get("/api/status")
+    assert resp.status_code == 200
+    assert resp.json()["db"] == "up"
+
+
 def test_slow_pre_tool_does_not_block_status(monkeypatch):
     monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
     monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")

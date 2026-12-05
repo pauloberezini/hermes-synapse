@@ -653,24 +653,28 @@ def mark_db_down() -> None:
 
 
 def mark_db_up(*, gen: int | None = None) -> None:
-    """Clear the breaker and status cache after a confirmed success.
+    """Clear the breaker after a confirmed success.
 
     A success that started before a newer outage (stale gen) must not resume
     traffic against a database that has since gone down. Every accepted
     success bumps generation so an in-flight probe started before this
-    success cannot mark the process down afterward.
+    success cannot mark the database down afterward. The /api/status TTL
+    cache is dropped only on down → up so a ping while already up reuses
+    the TTL.
     """
     global _down_until, _guard_generation, _probe_result
     if gen is not None and gen != _guard_generation:
         return
+    was_down = _down_until != 0.0
     _down_until = 0.0
     _guard_generation += 1
     _probe_result = (time.monotonic(), True, _guard_generation)
-    try:
-        from backend.db_guard import clear_status_ping_cache
-        clear_status_ping_cache()
-    except Exception:
-        pass
+    if was_down:
+        try:
+            from backend.db_guard import clear_status_ping_cache
+            clear_status_ping_cache()
+        except Exception:
+            pass
 
 
 def db_is_down() -> bool:

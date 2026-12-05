@@ -126,6 +126,22 @@ def test_successful_query_clears_down_so_status_agrees():
     assert db_guard._status_cached_at == 0.0
 
 
+def test_mark_db_up_while_already_up_keeps_status_cache():
+    """up → up still advances generation for in-flight probes, but keeps the TTL cache."""
+    from backend import db_guard
+
+    database.reset_db_breaker_for_tests()
+    db_guard._status_cached_at = time.monotonic()
+    db_guard._status_cached_ok = True
+    cached_at = db_guard._status_cached_at
+    gen = database.db_guard_generation()
+    database.mark_db_up()
+    assert database.db_is_down() is False
+    assert database.db_guard_generation() != gen
+    assert db_guard._status_cached_at == cached_at
+    assert db_guard._status_cached_ok is True
+
+
 def test_stale_success_does_not_clear_newer_outage():
     database.reset_db_breaker_for_tests()
     gen = database.db_guard_generation()
