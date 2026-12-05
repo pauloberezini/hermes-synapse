@@ -47,6 +47,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hermes}
       DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-hermes}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      HERMES_OWNER_EMAIL: ${HERMES_OWNER_EMAIL:-}
       # Fail-safe: execute_code is off unless the operator sets true.
       CODE_AGENTS_ENABLED: ${CODE_AGENTS_ENABLED:-false}
       # Fail-closed signing is off unless the operator sets true after a key exists.

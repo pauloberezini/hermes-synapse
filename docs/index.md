@@ -204,7 +204,7 @@ Full write-up: [Security model](/guide/security).
 ```bash
 git clone https://github.com/pauloberezini/hermes-synapse
 cd hermes-synapse
-cp .env.example .env   # LLM key + POSTGRES_PASSWORD, QDRANT_API_KEY, JWT_SECRET
+cp .env.example .env   # LLM key + POSTGRES_PASSWORD, QDRANT_API_KEY, JWT_SECRET + HERMES_OWNER_EMAIL
 docker compose up -d --build
 # Dashboard: http://127.0.0.1:9119
 # OTP is sent to Telegram (dev fallback: backend/data/.current_otp)

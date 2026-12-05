@@ -72,6 +72,7 @@ cp .env.example .env
 | `POSTGRES_PASSWORD` | yes (compose `:?`) | `openssl rand -hex 32` — backend also rejects `postgres` / `password` / `hermes` / empty |
 | `QDRANT_API_KEY` | yes, **≥16 chars** | `openssl rand -hex 32` |
 | `JWT_SECRET` | yes, **≥32 chars** | `openssl rand -hex 32` — compose only checks the var is set; short values boot then crash-loop (`FATAL: JWT_SECRET … shorter than 32`) |
+| `HERMES_OWNER_EMAIL` | yes | Set **before** first boot or upgrade. Operator email that should be admin. If unset, the earliest user becomes admin and a startup WARNING names them (user id and a masked email) |
 | `OPENROUTER_API_KEY` | for hosted LLM | from [openrouter.ai/keys](https://openrouter.ai/keys) |
 | `LLM_API_BASE` / `LLM_MODEL` | if not OpenRouter | local: `http://host.docker.internal:11434/v1` and `llama3`; key can be `local` |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` / `TELEGRAM_ADMIN_ID` | production OTP | BotFather + `@userinfobot` |
@@ -87,6 +88,8 @@ openssl rand -hex 32   # POSTGRES_PASSWORD
 openssl rand -hex 32   # QDRANT_API_KEY
 openssl rand -hex 32   # JWT_SECRET
 ```
+
+Set `HERMES_OWNER_EMAIL` in `.env` **before** upgrading or `docker compose up`. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Demotion rows are recorded on that first migration from main. Later restarts do not grant admin to a session subject that has no users row; those subjects are created as viewer. If it is unset, the earliest user becomes admin and a startup WARNING names them. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Restore admin with `python -m backend.auth set-role <user> admin`. Actor identifiers and free text in the decision log are masked at write time (email-like values look like `o***@domain`).
 
 Paste them into `.env`. Compose interpolation fails if they are **unset**. The backend then refuses known defaults when `ENV=production`.
 
@@ -310,6 +313,8 @@ docker compose up -d --no-build
 Measured image retag + `--no-build`: **3 s**, dashboard 200, verify still `ok`.
 
 Postgres named volumes keep data across image rolls. If a release includes a breaking schema change, restore from `backup/hermes.dump` taken **before** the upgrade.
+
+**Upgrade note:** On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Demotion rows are recorded on that first migration from main. Later restarts do not grant admin to a session subject that has no users row; those subjects are created as viewer. Set `HERMES_OWNER_EMAIL` before upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Tokens carrying a roles claim no longer grant that role. Actor identifiers and free text in the decision log are masked at write time (email-like values look like `o***@domain`).
 
 ## Offline verification of the hash-chained log
 

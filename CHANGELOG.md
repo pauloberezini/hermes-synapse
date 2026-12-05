@@ -6,11 +6,18 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Roles now come from the user record
+- Tokens without a roles claim are read-only (viewer). OTP sessions take their role from the users table instead of an implicit admin grant. The instance owner is admin; everyone else starts as viewer. Set `HERMES_OWNER_EMAIL` to pin the owner. Promote others with `python -m backend.auth set-role <user_id> <role>` or `PUT /api/users/{id}/role` (admin). Each role change is written to the hash-chained decision log. The first upgrade from main records demotion rows for former implicit admins. Actor identifiers and free text in that log are masked at write time (email-like values look like `o***@domain`). `authorize()` uses a replaceable provider (`HERMES_AUTHZ_PROVIDER` / `hermes.authz_providers`); the built-in hierarchy is the default.
+- **Upgrade note:** On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Demotion rows are recorded on that first migration from main. Later restarts do not grant admin to a session subject that has no users row; those subjects are created as viewer. Set `HERMES_OWNER_EMAIL` before upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Tokens carrying a roles claim no longer grant that role.
+
 ### 🛡️ Role-aware websocket messages; GET routes made side-effect free
 - WebSocket `/api/ws` checks roles per client message type. `chat_message` (agent run, history, file context) requires operator or higher. Viewers keep a read-only socket (init, events, status). Denied messages return a structured `error` / `forbidden` event and do not run the agent or write history.
 - `GET /api/governance/audit/key` no longer creates the signing key. Missing key returns 404. Key creation stays on startup or `POST /api/governance/audit/key` (admin).
 - `GET /api/uploads` returns an empty list when the directory is missing and does not create it.
 - `GET /api/models` already uses a 1-hour in-process cache; left unchanged.
+
+### 🛠️ Fixed
+- Owner sign-in by code keeps the admin role when HERMES_OWNER_EMAIL is set.
 
 ### 🔐 Sign-in
 - Fixed: an incorrect sign-in code no longer triggers repeated verification attempts.

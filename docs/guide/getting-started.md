@@ -19,7 +19,7 @@ cd hermes-synapse
 cp .env.example .env
 ```
 
-Set `OPENROUTER_API_KEY` (or a local model, below) and the three compose secrets:
+Set `OPENROUTER_API_KEY` (or a local model, below), `HERMES_OWNER_EMAIL` to the operator who should be admin, and the three compose secrets:
 
 ```bash
 # generate once; paste into .env
@@ -27,6 +27,8 @@ openssl rand -hex 32   # POSTGRES_PASSWORD
 openssl rand -hex 32   # QDRANT_API_KEY
 openssl rand -hex 32   # JWT_SECRET
 ```
+
+`HERMES_OWNER_EMAIL=you@example.com` is required so the instance owner is not picked as “the earliest user”. Set it **before** upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Restore admin with `python -m backend.auth set-role <user> admin`.
 
 `docker compose up` is the **pilot** stack: it fails fast if those secrets are missing or left as known defaults (`postgres`, `password`, `secret`, …).
 
@@ -92,7 +94,7 @@ Default `docker-compose.yml` is meant for a single-host enterprise pilot, not a 
 
 Existing installs that used `postgres/postgres` and published `5432`/`6333`/`8000`:
 
-1. Set `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, and `JWT_SECRET` in `.env`. Existing Postgres volumes keep the superuser they were initialized with — set `POSTGRES_USER=postgres` if that volume was created with the old default, then `ALTER USER` to a strong password.
+1. Set `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, `JWT_SECRET`, and `HERMES_OWNER_EMAIL` in `.env` **before** upgrading. Existing Postgres volumes keep the superuser they were initialized with — set `POSTGRES_USER=postgres` if that volume was created with the old default, then `ALTER USER` to a strong password. On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. If `HERMES_OWNER_EMAIL` is unset, the earliest user becomes admin and a startup WARNING names them. Tokens carrying a roles claim no longer grant that role. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`.
 2. Point any host-side tools at `127.0.0.1:9119` instead of `:8000`.
 3. Recreate: `docker compose up -d --build`. Named volumes are kept. If backend/sandbox volumes were created as root, chown them to `10001` / `10002` after the first non-root start fails with a permission error.
 
