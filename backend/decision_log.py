@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import threading
 import zipfile
 from contextlib import contextmanager
@@ -23,6 +24,25 @@ from backend.identity import Principal
 logger = logging.getLogger("hermes.decision_log")
 
 GENESIS = "0" * 64
+
+_EMAIL_RE = re.compile(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
+def chain_subject(value: str) -> str:
+    """Mask email-like subjects/ids at the chain write boundary. Non-emails unchanged."""
+    raw = str(value or "").strip()
+    if "@" not in raw:
+        return raw
+    from backend.auth import mask_email
+
+    return mask_email(raw)
+
+
+def mask_chain_text(text: str) -> str:
+    """Replace email-like tokens in free text with chain_subject()."""
+    if not text:
+        return text or ""
+    return _EMAIL_RE.sub(lambda m: chain_subject(m.group(0)), str(text))
 
 # Hashed body. seq and entry_hash are excluded so the digest can be checked.
 _HASH_FIELDS = (
@@ -182,7 +202,6 @@ def append(
     """
     from backend.governance import PIIGuard
 
-    clean_reason, _counts = PIIGuard.mask_pii(reason or "")
     if isinstance(actor, Principal):
         actor_subject = actor.subject
         roles = list(actor.roles)
@@ -198,6 +217,8 @@ def append(
             method = "system"
         else:
             method = auth_method
+    actor_subject = chain_subject(actor_subject)
+    clean_reason, _counts = PIIGuard.mask_pii(mask_chain_text(reason or ""))
 
     row: dict[str, Any] = {
         "tenant_id": tenant_id,
@@ -380,7 +401,7 @@ def export_zip(
         "last_seq": rows[-1]["seq"] if rows else None,
         "head_hash": rows[-1]["entry_hash"] if rows else "",
         "exported_at": datetime.now(UTC).isoformat(),
-        "exported_by": exported_by,
+        "exported_by": chain_subject(exported_by),
         "schema_ver": 1,
     }
     lines = [canonical_json(row) for row in rows]

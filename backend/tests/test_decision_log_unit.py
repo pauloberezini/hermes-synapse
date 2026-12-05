@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -442,3 +444,117 @@ def test_reason_is_pii_redacted() -> None:
         reason="call me +1 415 555 0100",
     )
     assert "555" not in dl.history(1)[0]["reason"]
+
+
+_CHAIN_EVENTS = (
+    "REQUESTED",
+    "APPROVED",
+    "REJECTED",
+    "CONSUMED",
+    "TIMEOUT",
+    "HOOK",
+    "ROLE_CHANGED",
+    "ROLE_CHANGE_DENIED",
+)
+
+_EMAIL_ACTOR = "owner-chain@example.test"
+
+
+def _row_blob(row: dict) -> str:
+    return " ".join("" if v is None else str(v) for v in row.values())
+
+
+@pytest.mark.parametrize("event", _CHAIN_EVENTS)
+def test_append_masks_email_actor_for_every_event_type(event: str) -> None:
+    from backend.auth import mask_email
+
+    principal = Principal(subject=_EMAIL_ACTOR, roles=("admin",), auth_method="otp")
+    dl.append(
+        event,
+        request_id=9000,
+        actor=principal,
+        action_name="execute_command",
+        payload={"user_id": _EMAIL_ACTOR},
+        bundle_hash=None,
+        reason=f"actor={_EMAIL_ACTOR}",
+    )
+    rows = [r for r in dl.history(9000) if r["event"] == event]
+    assert rows
+    blob = _row_blob(rows[-1])
+    assert _EMAIL_ACTOR not in blob
+    assert mask_email(_EMAIL_ACTOR) in rows[-1]["actor_subject"]
+    assert rows[-1]["actor_subject"] == mask_email(_EMAIL_ACTOR)
+
+
+def test_chain_event_param_list_covers_production_append_events() -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    found: set[str] = set()
+    for py_file in backend_dir.rglob("*.py"):
+        if "tests" in py_file.parts:
+            continue
+        text = py_file.read_text(encoding="utf-8")
+        if "dl_append(" not in text and "decision_log import append" not in text:
+            continue
+        for event in _CHAIN_EVENTS:
+            if f'"{event}"' in text or f"'{event}'" in text:
+                found.add(event)
+    assert found == set(_CHAIN_EVENTS)
+
+
+def test_masked_append_still_verifies_and_exports(tmp_path: Path) -> None:
+    from backend.auth import mask_email
+
+    principal = Principal(subject=_EMAIL_ACTOR, roles=("admin",), auth_method="otp")
+    dl.append(
+        "APPROVED",
+        request_id=42,
+        actor=principal,
+        action_name="execute_command",
+        payload={},
+        bundle_hash=None,
+        reason="ok",
+    )
+    result = dl.verify()
+    assert result.ok, result.error
+    body, filename = dl.export_zip(exported_by=_EMAIL_ACTOR)
+    archive = tmp_path / filename
+    archive.write_bytes(body)
+    verified = subprocess.run(
+        [sys.executable, str(_VERIFIER), str(archive)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stderr
+    packed = zipfile.ZipFile(io.BytesIO(body))
+    dumped = packed.read("decisions.jsonl").decode() + packed.read("manifest.json").decode()
+    assert _EMAIL_ACTOR not in dumped
+    assert mask_email(_EMAIL_ACTOR) in dumped
+    from backend.audit_signing import ensure_install_key
+    from hermes_audit_verify import verify_bundle
+
+    ensure_install_key()
+    signed_body, _signed_name = dl.export_signed_bundle()
+    signed = json.loads(signed_body.decode())
+    assert _EMAIL_ACTOR not in json.dumps(signed)
+    report = verify_bundle(signed, expected_fingerprint=signed["pubkey_fingerprint"])
+    assert report.ok
+
+
+def test_live_subject_matches_chain_only_when_masked() -> None:
+    from backend.auth import mask_email
+
+    live = _EMAIL_ACTOR
+    principal = Principal(subject=live, roles=("admin",), auth_method="otp")
+    dl.append(
+        "REJECTED",
+        request_id=43,
+        actor=principal,
+        action_name="execute_command",
+        payload={},
+        bundle_hash=None,
+    )
+    stored = dl.history(43)[-1]["actor_subject"]
+    assert stored != live
+    assert stored == mask_email(live)
+    assert dl.chain_subject(live) == stored

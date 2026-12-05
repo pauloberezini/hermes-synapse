@@ -715,11 +715,10 @@ def _actor_label(actor: str) -> str:
 
 
 def _audit_id(value: str) -> str:
-    """Mask email-like subjects/ids for the decision log. users.id is unchanged."""
-    raw = str(value or "").strip()
-    if "@" in raw:
-        return mask_email(raw)
-    return raw
+    """Same representation as decision_log.chain_subject. users.id is unchanged."""
+    from backend.decision_log import chain_subject
+
+    return chain_subject(value)
 
 
 def _migration_already_logged(user_id: str, old_role: str, new_role: str) -> bool:
@@ -815,11 +814,13 @@ def warn_if_owner_unpinned() -> None:
         return
     admins = [u for u in users if u.get("role") == "admin"]
     pool = admins or users
+    from backend.decision_log import chain_subject
+
     owner = min(pool, key=lambda u: (int(u.get("created_at") or 0), str(u.get("id") or "")))
     logger.warning(
         "HERMES_OWNER_EMAIL is not set; owner is user_id=%s email=%s. "
         "Set HERMES_OWNER_EMAIL to pin the instance owner.",
-        owner.get("id"),
+        chain_subject(str(owner.get("id") or "")),
         mask_email(str(owner.get("email") or "")),
     )
 
@@ -845,10 +846,16 @@ def migrate_user_roles() -> None:
 
     ensure_users_schema()
     now = int(time.time())
+    from backend.decision_log import chain_subject
+
     for subject, created_at in list_auth_session_subjects():
         if get_user(subject) is None:
-            upsert_user(subject, email=None, role="viewer", created_at=int(created_at or now))
-            logger.info("rbac migrate: created user_id=%s from auth_sessions", subject)
+            # ponytail: pre-users-table OTP sessions were implicit admin
+            upsert_user(subject, email=None, role="admin", created_at=int(created_at or now))
+            logger.info(
+                "rbac migrate: created user_id=%s from auth_sessions",
+                chain_subject(str(subject)),
+            )
 
     users = list_users()
     owner_email = _owner_email_env()
@@ -878,16 +885,20 @@ def migrate_user_roles() -> None:
                 continue
             db_set_user_role(uid, new)
             _invalidate_role_cache(uid)
-            logger.info("rbac migrate: user_id=%s %s -> %s", uid, old, new)
-            if not _migration_already_logged(uid, old, new):
-                _audit_role_change(
-                    "system",
-                    uid,
-                    old,
-                    new,
-                    migration=True,
-                    owner_selection=method,
-                )
+            logger.info(
+                "rbac migrate: user_id=%s %s -> %s",
+                chain_subject(uid),
+                old,
+                new,
+            )
+            _audit_role_change(
+                "system",
+                uid,
+                old,
+                new,
+                migration=True,
+                owner_selection=method,
+            )
         set_setting(_MIGRATION_FLAG, "1")
     warn_if_owner_unpinned()
 

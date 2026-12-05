@@ -183,6 +183,41 @@ def test_role_audit_masks_email_like_ids_in_every_column(monkeypatch):
     assert verify_chain().ok
 
 
+def test_promote_demote_promote_writes_three_rows_remigration_writes_zero(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, set_role
+
+    owner = "owner-repromote@example.test"
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM approval_decisions")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    assert (db_mod.get_user(owner) or {}).get("role") == "admin"
+    set_role(owner, "viewer", actor="cli")
+    assert (db_mod.get_user(owner) or {}).get("role") == "viewer"
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    assert (db_mod.get_user(owner) or {}).get("role") == "admin"
+    rows = db_mod._execute(
+        "SELECT event, action_name, reason FROM approval_decisions WHERE event = 'ROLE_CHANGED' ORDER BY seq"
+    )
+    owner_rows = [r for r in rows if owner not in str(r[2] or "") and "o***@example.test" in str(r[2] or "")]
+    # three role changes for the owner: migrate promote, set-role demote, migrate promote
+    assert len(owner_rows) == 3, owner_rows
+    actions = [r[1] for r in owner_rows]
+    assert actions.count("rbac.migrate") == 2
+    assert actions.count("rbac.set_role") == 1
+    after = len(rows)
+    migrate_user_roles()
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    later = db_mod._execute(
+        "SELECT event, action_name, reason FROM approval_decisions WHERE event = 'ROLE_CHANGED' ORDER BY seq"
+    )
+    assert len(later) == after
+    assert verify_chain().ok
+
+
 def test_migration_already_logged_uses_masked_reason(monkeypatch):
     from backend.auth import _MIGRATION_FLAG, _migration_already_logged, ensure_user
 
@@ -201,22 +236,35 @@ def test_migration_already_logged_uses_masked_reason(monkeypatch):
     assert _migration_audit_count() == before
 
 
-def test_migration_demotes_implicit_admin_and_audits(monkeypatch):
-    from backend.auth import _MIGRATION_FLAG, ensure_user
+def test_migration_demotes_implicit_admin_and_audits(monkeypatch, caplog):
+    from backend.auth import _MIGRATION_FLAG
 
-    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner-implicit@example.test")
+    owner = "owner-implicit@example.test"
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
     db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM auth_sessions")
+    db_mod._execute("DELETE FROM approval_decisions")
     db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
-    ensure_user("local-admin", role="admin")
+    now = int(time.time())
+    db_mod.upsert_auth_session("aa" * 32, "local-admin", "admin", now - 50, now + 3600, now)
+    db_mod.upsert_auth_session("bb" * 32, "other-admin", "admin", now - 10, now + 3600, now)
+    before = _migration_audit_count()
     migrate_user_roles()
     assert (db_mod.get_user("local-admin") or {}).get("role") == "viewer"
+    assert (db_mod.get_user("other-admin") or {}).get("role") == "viewer"
     rows = db_mod._execute(
         "SELECT reason FROM approval_decisions WHERE event = 'ROLE_CHANGED' AND action_name = 'rbac.migrate'"
     )
-    dumped = " ".join(str(r[0]) for r in rows)
-    assert "local-admin" in dumped
-    assert "admin->viewer" in dumped
-    assert "owner-implicit@example.test" not in dumped
+    reasons = [str(r[0] or "") for r in rows]
+    demotions = [r for r in reasons if "admin->viewer" in r]
+    assert _migration_audit_count() > before
+    assert len(demotions) >= 2
+    assert any("local-admin" in r for r in demotions)
+    assert any("other-admin" in r for r in demotions)
+    blob = " ".join(reasons)
+    assert owner not in blob
+    assert owner not in caplog.text
     assert verify_chain().ok
 
 

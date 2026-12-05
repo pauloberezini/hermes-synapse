@@ -7,7 +7,10 @@ import hashlib
 import hmac
 import io
 import json
+import subprocess
+import sys
 import time
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -204,3 +207,71 @@ def test_role_lookup_fail_closed_when_db_down():
         assert get_user_roles(token) == []
         assert check_rbac_permission(token, "viewer") is False
         assert _post_upload(token).status_code == 403
+
+
+def test_otp_owner_approve_reject_chain_has_no_raw_email(monkeypatch, tmp_path):
+    from backend.auth import _MIGRATION_FLAG, mask_email, migrate_user_roles
+    from backend import database as db_mod
+    from backend.decision_log import export_zip, history, verify as verify_chain
+    from backend.governance import ApprovalQueue
+
+    owner = "owner-otp-chain@example.test"
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    token = create_session()
+    principal = principal_from_token(token)
+    assert principal.subject == owner
+    assert check_rbac_permission(token, "admin") is True
+
+    approve_id = ApprovalQueue.request_approval(
+        "otp-agent", "execute_command", {"command": "echo approve"}
+    )
+    reject_id = ApprovalQueue.request_approval(
+        "otp-agent", "execute_command", {"command": "echo reject"}
+    )
+    client = _client(token)
+    approved = client.post(
+        f"/api/governance/approvals/{approve_id}/resolve",
+        json={"decision": "APPROVED", "resolver_note": "ok"},
+    )
+    rejected = client.post(
+        f"/api/governance/approvals/{reject_id}/resolve",
+        json={"decision": "REJECTED", "resolver_note": "no"},
+    )
+    assert approved.status_code == 200
+    assert rejected.status_code == 200
+
+    rows = db_mod._execute("SELECT * FROM approval_decisions")
+    blob = " ".join("" if col is None else str(col) for row in rows for col in row)
+    assert owner not in blob
+    masked = mask_email(owner)
+    assert masked in blob
+    approve_row = next(r for r in history(approve_id) if r["event"] == "APPROVED")
+    reject_row = next(r for r in history(reject_id) if r["event"] == "REJECTED")
+    assert approve_row["actor_subject"] == masked
+    assert reject_row["actor_subject"] == masked
+    assert approve_row["actor_subject"] != principal.subject
+    detail = ApprovalQueue.get_detail(approve_id)
+    assert detail is not None
+    assert detail["approver"] == masked
+    result = verify_chain()
+    assert result.ok, result.error
+    body, filename = export_zip()
+    packed = zipfile.ZipFile(io.BytesIO(body))
+    dumped = packed.read("decisions.jsonl").decode() + packed.read("manifest.json").decode()
+    assert owner not in dumped
+    archive = tmp_path / filename
+    archive.write_bytes(body)
+    verified = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parents[2] / "scripts" / "verify_decision_log.py"),
+            str(archive),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stderr
