@@ -992,8 +992,6 @@ def test_auth_503_recovers_without_restart(monkeypatch):
 
     blocked["on"] = False
     time.sleep(1.2)
-    from backend.database import reset_db_guard_for_tests
-    reset_db_guard_for_tests()
 
     read_up = admin_client.get("/api/config")
     assert read_up.status_code == 200, read_up.text
@@ -1003,6 +1001,62 @@ def test_auth_503_recovers_without_restart(monkeypatch):
     viewer_up = viewer_client.post("/api/tasks", json=TASK_BODY)
     assert viewer_up.status_code == 403, viewer_up.text
     assert "role" in viewer_up.text.lower()
+
+
+def test_unclassified_session_lookup_error_is_503_not_allow(monkeypatch):
+    """A driver error that is not a connect-timeout string must still 503, not 200."""
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+
+    def _boom(*_a, **_k):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr("backend.database.get_auth_session", _boom)
+    t0 = time.monotonic()
+    resp = client.get("/api/config")
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+    assert "system_prompt" not in resp.text
+
+
+def test_unclassified_role_lookup_error_is_503_not_role_403(monkeypatch):
+    token = _jwt_for("editor", monkeypatch)
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+
+    def _boom(*_a, **_k):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr("backend.database.get_user", _boom)
+    t0 = time.monotonic()
+    resp = client.post("/api/tasks", json=TASK_BODY)
+    elapsed = time.monotonic() - t0
+    assert elapsed <= AUTH_DOWN_BUDGET_S, elapsed
+    _assert_db_unavailable(resp)
+
+
+def test_ws_receive_loop_closes_when_db_goes_down(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = TestClient(app)
+
+    with patch("backend.main.agent_instance.respond", new_callable=AsyncMock) as respond:
+        with client.websocket_connect(f"/api/ws?token={quote(token, safe='')}") as ws:
+            init = ws.receive_json()
+            assert init["type"] == "init"
+            _cut_sqlite(monkeypatch)
+            ws.send_json({"type": "chat_message", "content": "should-not-run", "chat_id": "ws-db-down"})
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_json()
+    respond.assert_not_called()
 
 
 def test_db_down_never_allows_mesh_or_tasks(monkeypatch):

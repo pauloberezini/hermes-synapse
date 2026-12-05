@@ -2128,6 +2128,8 @@ async def get_history_sessions():
                 "schedule_info": schedule_info
             })
         return sessions_response
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
         logger.error("Error in get_history_sessions: %s", e)
         return [{"id": "dashboard", "title": "Main Terminal", "agent_id": None, "is_scheduled": False}]
@@ -2144,6 +2146,8 @@ async def set_session_agent(request: Request, session_id: str, payload: SessionA
         title = get_session_title(session_id) or session_id
         save_session_metadata(session_id, title, agent_id=payload.agent_id)
         return {"status": "success", "message": f"Session {session_id} target agent set to {payload.agent_id}"}
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -2423,11 +2427,13 @@ async def websocket_endpoint(websocket: WebSocket):
         import json
 
         if db_is_down():
+            manager.disconnect(websocket)
             await websocket.close(code=1013)
             return
         try:
             history = get_chat_history("dashboard")
         except DatabaseUnavailable:
+            manager.disconnect(websocket)
             await websocket.close(code=1013)
             return
         init_payload = {
@@ -2455,6 +2461,10 @@ async def websocket_endpoint(websocket: WebSocket):
                 if required_role is None:
                     continue
                 try:
+                    ok, _principal = await await_with_db_deadline(authenticate_request, token)
+                    if not ok:
+                        await websocket.close(code=1008)
+                        return
                     allowed = check_rbac_permission(token, required_role)
                 except DatabaseUnavailable:
                     await websocket.close(code=1013)

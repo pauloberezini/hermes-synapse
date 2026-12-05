@@ -36,6 +36,23 @@ _CONNECTIVITY_NEEDLES = (
     "temporarily down",
     "connection not open",
     "could not connect to server",
+    "unable to open database file",
+    "disk i/o error",
+    "connection already closed",
+    "connection is closed",
+    "canceling statement",
+    "querycanceled",
+)
+_SQL_NEEDLES = (
+    "syntax",
+    "constraint",
+    "unique",
+    "foreign key",
+    "no such table",
+    "no such column",
+    "not null",
+    "datatype mismatch",
+    "has no column",
 )
 
 
@@ -49,7 +66,12 @@ def is_connectivity_error(exc: BaseException) -> bool:
     if orig is not None and orig is not exc and is_connectivity_error(orig):
         return True
     text = str(exc).lower()
-    return any(needle in text for needle in _CONNECTIVITY_NEEDLES)
+    if any(needle in text for needle in _SQL_NEEDLES):
+        return False
+    if any(needle in text for needle in _CONNECTIVITY_NEEDLES):
+        return True
+    name = type(exc).__name__.lower()
+    return "interface" in name or "disconnection" in name
 
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "hermes.db")
@@ -141,9 +163,26 @@ class SQLiteBackend(DatabaseBackend):
 
     @contextmanager
     def connect(self):
-        conn = _get_conn()
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
+        try:
+            conn = _get_conn()
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            if is_connectivity_error(exc):
+                mark_db_down()
+                raise DatabaseUnavailable("database unavailable") from exc
+            raise
         try:
             yield conn
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            if is_connectivity_error(exc):
+                mark_db_down()
+                raise DatabaseUnavailable("database unavailable") from exc
+            raise
         finally:
             conn.close()
 
@@ -239,12 +278,30 @@ class PostgresBackend(DatabaseBackend):
     @contextmanager
     def connect(self):
         """Yield a psycopg2 raw connection from the SQLAlchemy pool."""
-        raw_conn = self._engine.raw_connection()
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
+        try:
+            raw_conn = self._engine.raw_connection()
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            if is_connectivity_error(exc):
+                mark_db_down()
+                raise DatabaseUnavailable("database unavailable") from exc
+            raise
         try:
             yield raw_conn
             raw_conn.commit()
-        except Exception:
-            raw_conn.rollback()
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            try:
+                raw_conn.rollback()
+            except Exception:
+                pass
+            if is_connectivity_error(exc):
+                mark_db_down()
+                raise DatabaseUnavailable("database unavailable") from exc
             raise
         finally:
             raw_conn.close()
@@ -1872,7 +1929,12 @@ def save_message(session_id: str, role: str, content: str, cost_usd: float = 0.0
             "INSERT INTO messages (session_id, role, content, cost_usd, timestamp) VALUES (?, ?, ?, ?, ?)",
             (session_id, role, content, cost_usd, timestamp),
         )
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
+        if is_connectivity_error(e):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from e
         logger.error(f"Error saving message: {e}")
         return None
 
@@ -2016,7 +2078,12 @@ def clear_chat_history(session_id: str):
     try:
         _rowcount("DELETE FROM messages WHERE session_id = ?", (session_id,))
         logger.info(f"Cleared database history for session: {session_id}")
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
+        if is_connectivity_error(e):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from e
         logger.error(f"Error clearing chat history: {e}")
 
 def match_failure_marker(text: str, markers: Any) -> Optional[str]:
@@ -2195,7 +2262,12 @@ def get_decision_logs(limit: int = 100) -> List[Dict[str, Any]]:
                     "tool_calls_log": tool_calls_log,
                 })
         return logs
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
+        if is_connectivity_error(e):
+            mark_db_down()
+            raise DatabaseUnavailable("database unavailable") from e
         logger.error(f"Error retrieving decision logs: {e}")
         return []
 

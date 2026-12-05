@@ -133,16 +133,18 @@ def _reraise_if_db_unavailable(exc: BaseException) -> None:
 
 
 def _fetch_session(token: str) -> Optional[Dict[str, Any]]:
-    from backend.database import DatabaseUnavailable, db_is_down, get_auth_session
+    from backend.database import DatabaseUnavailable, db_is_down, get_auth_session, mark_db_down
 
     if db_is_down():
         raise DatabaseUnavailable("database unavailable")
     try:
         return get_auth_session(_token_sha256(token))
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
         _reraise_if_db_unavailable(e)
-        logger.debug("Failed to load auth session: %s", e)
-        return None
+        mark_db_down()
+        raise DatabaseUnavailable("database unavailable") from e
 
 
 def _revoke_session(token: str) -> None:
@@ -484,9 +486,13 @@ def _role_for_subject(user_id: str) -> str:
         return hit[1]
     try:
         user = get_user(user_id)
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
         _reraise_if_db_unavailable(e)
-        raise
+        from backend.database import mark_db_down
+        mark_db_down()
+        raise DatabaseUnavailable("database unavailable") from e
     role = str((user or {}).get("role") or "viewer").lower()
     if role not in ROLE_HIERARCHY:
         role = "viewer"
@@ -499,8 +505,9 @@ def get_user_roles(token: str) -> List[str]:
 
     Live OTP sessions and JWTs re-read the DB on every miss of a <=5s cache.
     A token with a subject but no user row (and no roles claim) is viewer.
-    DB failures are fail-closed (no roles). Invalid unauthenticated tokens
-    still report viewer, matching prior check_rbac_permission behavior.
+    DB failures raise rather than returning empty roles (empty roles would
+    surface as a 403). Invalid unauthenticated tokens still report viewer,
+    matching prior check_rbac_permission behavior.
     """
     try:
         row = _fetch_session(token)
@@ -586,7 +593,10 @@ class DefaultAuthorizationProvider:
                 required = granted
         try:
             roles = _roles_of(user)
-        except Exception:
+        except Exception as exc:
+            from backend.database import DatabaseUnavailable
+            if isinstance(exc, DatabaseUnavailable):
+                raise
             return AuthDecision(False, required, "role lookup failed")
         level = max((ROLE_HIERARCHY.get(r, 0) for r in roles), default=0)
         need = ROLE_HIERARCHY.get(required, 100)
@@ -680,6 +690,9 @@ def authorize(user: Any, action: str, resource: Any = None) -> AuthDecision:
     try:
         result = provider.authorize(user, action, resource)
     except Exception as exc:
+        from backend.database import DatabaseUnavailable
+        if isinstance(exc, DatabaseUnavailable):
+            raise
         logger.error(
             "authorization provider raised %s during authorize action=%s",
             type(exc).__name__,
