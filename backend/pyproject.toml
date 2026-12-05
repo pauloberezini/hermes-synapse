@@ -57,14 +57,19 @@ market-alpaca = [
 ]
 
 [tool.uv]
-# ponytail: cap majors; remaining crit/high need pillow 13 / cryptography 50 / filelock 4
+# ponytail: floor image CVE packages. pillow 13 and filelock 4.2 need py>=3.11;
+# soupsieve 4 needs py>=3.11.5. Keep 3.10 on the last version that installs there.
 constraint-dependencies = [
     "anyio>=4.16.0",
     "certifi>=2026.11.20",
-    "cryptography>=49,<50",
+    "cryptography>=50",
+    "filelock>=4.2.1; python_full_version >= '3.11'",
     "fsspec>=2026.6.0,<2027",
     "httplib2>=0.32.1,<0.33",
-    "pillow>=12.3.0,<13",
+    "oauthlib>=4.0.1",
+    "pillow>=13; python_full_version >= '3.11'",
+    "pillow>=12.3.0; python_full_version < '3.11'",
+    "soupsieve>=4; python_full_version >= '3.11.5'",
     "pyasn1>=0.6.5,<0.7",
     "starlette>=1.3.1,<1.4",
     "urllib3>=2.8.0,<3",

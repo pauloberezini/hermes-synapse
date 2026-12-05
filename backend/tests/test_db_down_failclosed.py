@@ -171,6 +171,46 @@ def test_status_reports_db_up_on_sqlite():
     assert data["db"] == "up"
 
 
+def test_repeated_status_within_ttl_hits_db_once(monkeypatch):
+    """Live DB: N public /api/status calls inside the TTL share one ping."""
+    from backend import database
+
+    monkeypatch.setenv("HERMES_STATUS_PING_CACHE_S", "5")
+    original = database._probe_select_1
+    hits = {"n": 0}
+
+    def _count():
+        hits["n"] += 1
+        return original()
+
+    monkeypatch.setattr(database, "_probe_select_1", _count)
+    client = _client(token=None)
+    n = 20
+    for _ in range(n):
+        resp = client.get("/api/status")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["db"] == "up"
+    assert hits["n"] == 1, f"{hits['n']} DB probes for {n} /api/status calls"
+
+
+def test_status_cache_flushes_immediately_after_recovery():
+    """down → up must drop a cached db=down so the next /api/status is up."""
+    from backend import database, db_guard
+
+    client = _client(token=None)
+    assert client.get("/api/status").json()["db"] == "up"
+    database.mark_db_down()
+    db_guard._status_cached_at = time.monotonic()
+    db_guard._status_cached_ok = False
+    with database._get_backend().connect() as conn:
+        conn.execute("SELECT 1")
+    assert database.db_is_down() is False
+    assert db_guard._status_cached_at == 0.0
+    resp = client.get("/api/status")
+    assert resp.status_code == 200
+    assert resp.json()["db"] == "up"
+
+
 def test_slow_pre_tool_does_not_block_status(monkeypatch):
     monkeypatch.setenv("HERMES_GATEWAY_TOKEN", CANARY)
     monkeypatch.setenv("HERMES_GATEWAY_WAIT", "0")
@@ -1012,6 +1052,148 @@ def test_auth_503_recovers_without_restart(monkeypatch):
     assert "role" in viewer_up.text.lower()
 
 
+def _join_db_probe_threads(timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in list(threading.enumerate()):
+        if thread.name == "hermes-db-probe":
+            thread.join(max(0.0, deadline - time.monotonic()))
+            assert not thread.is_alive(), thread.name
+
+
+def test_http_recovery_503s_stay_inside_retry_after_then_stay_up(monkeypatch):
+    """After DB returns, 503s stay inside Retry-After from breaker open; none after first 200.
+
+    Window origin is breaker open (the confirmed outage that called mark_db_down),
+    not restore. A deadline probe started during the outage is held on a barrier
+    until after the first 200 so a late failure cannot retrip.
+    """
+    from backend import database
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    status_client = _client(token=None)
+
+    up = client.get("/api/config")
+    assert up.status_code == 200, up.text
+    assert "system_prompt" in up.json()
+    status_up = status_client.get("/api/status")
+    assert status_up.status_code == 200
+    assert status_up.json()["db"] == "up"
+
+    blocked = {"on": True}
+    hang_once = {"on": True}
+    original_connect = database.SQLiteBackend.connect
+    original_get_conn = database._get_conn
+    original_probe = database._probe_select_1
+    original_mark_down = database.mark_db_down
+    probe_started = threading.Event()
+    probe_release = threading.Event()
+    breaker_opened_at: list[float] = []
+
+    def _mark_down():
+        breaker_opened_at.append(time.monotonic())
+        return original_mark_down()
+
+    def _connect(self):
+        if blocked["on"]:
+            if hang_once["on"]:
+                hang_once["on"] = False
+                time.sleep(float(DEADLINE_ENV) + 0.5)
+            raise ConnectionRefusedError("connection refused")
+        return original_connect(self)
+
+    def _get_conn():
+        if blocked["on"]:
+            raise ConnectionRefusedError("connection refused")
+        return original_get_conn()
+
+    def _probe():
+        if (
+            not probe_started.is_set()
+            and threading.current_thread().name == "hermes-db-probe"
+        ):
+            probe_started.set()
+            probe_release.wait(6)
+            return False, OSError("could not connect to server")
+        if blocked["on"]:
+            return False, OSError("could not connect to server")
+        return original_probe()
+
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _connect)
+    monkeypatch.setattr(database, "_get_conn", _get_conn)
+    monkeypatch.setattr(database, "_probe_select_1", _probe)
+    monkeypatch.setattr(database, "mark_db_down", _mark_down)
+
+    try:
+        down = client.get("/api/config")
+        _assert_db_unavailable(down)
+        assert probe_started.wait(2), "deadline probe did not start"
+
+        waited = time.monotonic() + 2.0
+        while time.monotonic() < waited and not database.db_is_down():
+            time.sleep(0.02)
+        assert database.db_is_down() is True
+        assert breaker_opened_at, "breaker did not open"
+        t_breaker_open = breaker_opened_at[0]
+        still_down = client.get("/api/config")
+        _assert_db_unavailable(still_down)
+        retry_after = int(still_down.headers["retry-after"])
+        assert retry_after >= 1
+        status_down = status_client.get("/api/status")
+        assert status_down.status_code == 200
+        assert status_down.json()["db"] == "down"
+
+        blocked["on"] = False
+        window_end = t_breaker_open + retry_after
+        codes_after_restore = []
+        first_200 = None
+        first_200_at = None
+        deadline = window_end + 1.5
+        while time.monotonic() < deadline:
+            resp = client.get("/api/config")
+            now = time.monotonic()
+            codes_after_restore.append((now, resp.status_code))
+            if resp.status_code == 200:
+                first_200 = resp
+                first_200_at = now
+                break
+            _assert_db_unavailable(resp)
+            time.sleep(0.05)
+
+        assert first_200 is not None, codes_after_restore
+        assert "system_prompt" in first_200.json()
+        fives = [(t, c) for t, c in codes_after_restore if c == 503]
+        assert fives, "cooldown must still 503 after restore until Retry-After elapses"
+        for t, _code in fives:
+            assert t <= window_end + 0.15, (
+                f"503 at {t - t_breaker_open:.3f}s after breaker open; "
+                f"Retry-After={retry_after}s"
+            )
+        assert first_200_at >= window_end - 0.2, (
+            f"first 200 at {first_200_at - t_breaker_open:.3f}s; "
+            f"Retry-After window is {retry_after}s from breaker open"
+        )
+
+        after_first = [client.get("/api/config") for _ in range(4)]
+        after_first.append(status_client.get("/api/status"))
+        probe_release.set()
+        _join_db_probe_threads()
+        after_probe = [client.get("/api/config") for _ in range(4)]
+        after_probe.append(status_client.get("/api/status"))
+
+        for resp in after_first + after_probe:
+            assert resp.status_code == 200, resp.text
+        assert "system_prompt" in after_first[0].json()
+        for resp in (after_first[-1], after_probe[-1]):
+            assert resp.json()["db"] == "up"
+        assert database.db_is_down() is False
+    finally:
+        probe_release.set()
+        _join_db_probe_threads()
+
+
 def test_non_connectivity_session_lookup_does_not_trip_breaker(monkeypatch):
     """Integrity/locked lookup errors deny this request only; the next one still works."""
     from backend import database
@@ -1108,7 +1290,9 @@ def test_auth_lookup_timeout_caps_postgres_connect_args(monkeypatch):
     timeout = auth_lookup_timeout_s()
     assert timeout < 2.0
     args = database._postgres_connect_args(timeout_s=timeout)
-    assert 1 <= int(args["connect_timeout"]) <= int(timeout)
+    # libpq integer seconds; values below 2 are treated as 2 — pass 2 explicitly.
+    assert args["connect_timeout"] == 2
+    assert args["tcp_user_timeout"] == 2000
     assert f"statement_timeout={int(timeout * 1000)}" in args["options"]
 
 

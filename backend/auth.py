@@ -123,13 +123,13 @@ def _persist_session(
 
 
 def _reraise_if_db_unavailable(exc: BaseException) -> None:
-    from backend.database import DatabaseUnavailable, is_connectivity_error, mark_db_down
+    from backend.database import DatabaseUnavailable, _wrap_db_failure
 
     if isinstance(exc, DatabaseUnavailable):
         raise exc
-    if is_connectivity_error(exc):
-        mark_db_down()
-        raise DatabaseUnavailable("database unavailable") from exc
+    wrapped = _wrap_db_failure(exc)
+    if wrapped is not None:
+        raise wrapped from exc
 
 
 def _fetch_session(token: str) -> Optional[Dict[str, Any]]:
@@ -402,8 +402,9 @@ def session_known_expiry(token: str) -> Optional[int]:
 def database_unavailable_response():
     """Neutral HTTP 503 for a down database. Never a role-based 403.
 
-    Does not trip the process-wide breaker; only connectivity/timeout paths
-    call mark_db_down so a one-off lookup error cannot 503 later requests.
+    Does not trip the process-wide breaker; only confirmed connectivity
+    failures mark the database down so a pool or statement timeout cannot
+    503 later requests.
     """
     from fastapi.responses import JSONResponse
     from backend.database import db_cooldown_s
