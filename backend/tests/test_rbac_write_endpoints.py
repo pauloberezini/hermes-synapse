@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.auth import create_session
+from backend.auth import create_session, ensure_user
 from backend.evidence import build_bundle
 from backend.governance import ApprovalQueue
 from backend.main import app
@@ -41,6 +41,7 @@ def _sign_jwt(payload: dict, secret: str) -> str:
 
 def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    ensure_user(f"user-{role}", role=role, email=f"user-{role}@example.test")
     now = int(time.time())
     return _sign_jwt(
         {"sub": f"user-{role}", "roles": [role], "exp": now + 3600},

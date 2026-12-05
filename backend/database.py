@@ -614,6 +614,16 @@ def init_db(force: bool = False):
             purge_invalid_distilled_skills()
         except Exception as e:
             logger.debug(f"Post-init cleanup warning: {e}")
+        try:
+            from backend.auth import migrate_user_roles
+            migrate_user_roles()
+        except Exception as e:
+            logger.warning("RBAC role migration skipped: %s", e)
+        try:
+            from backend.auth import init_authz_provider
+            init_authz_provider()
+        except Exception:
+            logger.error("authorization provider init failed; authorize() is fail-closed")
 
 
 def _init_sqlite_schema():
@@ -1067,12 +1077,12 @@ def _do_init_sqlite_schema(conn):
 
 
 def _init_auth_tables(cursor) -> None:
-    """Login sessions and hashed OTP state shared across workers/replicas."""
+    """Login sessions, hashed OTP state, and the users/role catalog."""
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS auth_sessions (
             token_sha256 TEXT PRIMARY KEY,
             subject TEXT NOT NULL DEFAULT 'local-admin',
-            roles TEXT NOT NULL DEFAULT 'admin',
+            roles TEXT NOT NULL DEFAULT 'viewer',
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL,
             last_seen_at INTEGER NOT NULL,
@@ -1086,6 +1096,14 @@ def _init_auth_tables(cursor) -> None:
             expires_at INTEGER NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
             locked INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT,
+            role TEXT NOT NULL DEFAULT 'viewer',
+            created_at INTEGER NOT NULL
         )
     """)
 
@@ -4094,6 +4112,102 @@ def revoke_auth_session(token_sha256: str, revoked_at: int) -> None:
         "UPDATE auth_sessions SET revoked_at = ? WHERE token_sha256 = ? AND revoked_at IS NULL",
         (revoked_at, token_sha256),
     )
+
+
+def ensure_users_schema() -> None:
+    """Add users.role (default viewer) on SQLite and Postgres. Safe to re-run."""
+    backend = _get_backend()
+    with backend.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT,
+                role TEXT NOT NULL DEFAULT 'viewer',
+                created_at INTEGER NOT NULL
+            )
+        """)
+        if isinstance(backend, PostgresBackend):
+            _postgres_add_column_if_not_exists(cur, conn, "users", "role", "TEXT NOT NULL DEFAULT 'viewer'")
+            _postgres_add_column_if_not_exists(cur, conn, "users", "email", "TEXT")
+            _postgres_add_column_if_not_exists(cur, conn, "users", "created_at", "INTEGER")
+        else:
+            try:
+                cur.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer'")
+            except Exception:
+                pass
+            try:
+                cur.execute("ALTER TABLE users ADD COLUMN email TEXT")
+            except Exception:
+                pass
+            try:
+                cur.execute("ALTER TABLE users ADD COLUMN created_at INTEGER")
+            except Exception:
+                pass
+        conn.commit()
+
+
+def _user_from_row(row: Any) -> Dict[str, Any]:
+    return {
+        "id": row[0],
+        "email": row[1],
+        "role": row[2],
+        "created_at": int(row[3] or 0),
+    }
+
+
+def get_user(user_id: str) -> Optional[Dict[str, Any]]:
+    rows = _execute(
+        "SELECT id, email, role, created_at FROM users WHERE id = ?",
+        (user_id,),
+    )
+    if not rows:
+        return None
+    return _user_from_row(rows[0])
+
+
+def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    rows = _execute(
+        "SELECT id, email, role, created_at FROM users WHERE lower(email) = lower(?)",
+        (email,),
+    )
+    if not rows:
+        return None
+    return _user_from_row(rows[0])
+
+
+def list_users() -> List[Dict[str, Any]]:
+    rows = _execute("SELECT id, email, role, created_at FROM users")
+    return [_user_from_row(r) for r in rows]
+
+
+def list_auth_session_subjects() -> List[tuple]:
+    rows = _execute(
+        "SELECT subject, MIN(created_at) FROM auth_sessions GROUP BY subject"
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
+def upsert_user(
+    user_id: str,
+    email: Optional[str],
+    role: str,
+    created_at: int,
+) -> None:
+    _execute(
+        """
+        INSERT INTO users (id, email, role, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            email = COALESCE(excluded.email, users.email),
+            role = excluded.role
+        """,
+        (user_id, email, role, created_at),
+    )
+
+
+def set_user_role(user_id: str, role: str) -> None:
+    _execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
 
 
 # Auto-initialize database schema on import to prevent missing tables

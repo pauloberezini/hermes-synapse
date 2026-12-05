@@ -404,6 +404,32 @@ async def logout(request: Request):
     destroy_session(token)
     return {"status": "success"}
 
+
+class UserRoleUpdate(BaseModel):
+    role: str
+
+
+@app.put("/api/users/{user_id}/role")
+async def set_user_role_api(user_id: str, payload: UserRoleUpdate, request: Request):
+    from backend.auth import check_rbac_permission, record_denied_role_change, set_role
+    from backend.identity import current_principal
+
+    auth_header = request.headers.get("Authorization") or ""
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+    actor = "unknown"
+    try:
+        actor = current_principal(request).subject
+    except Exception:
+        pass
+    if not check_rbac_permission(token, "admin"):
+        record_denied_role_change(actor, user_id, payload.role)
+        raise HTTPException(status_code=403, detail="Changing user roles requires admin role")
+    try:
+        row = set_role(user_id, payload.role, actor=actor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "success", "user_id": row.get("id"), "role": row.get("role")}
+
 from fastapi.staticfiles import StaticFiles
 import os
 

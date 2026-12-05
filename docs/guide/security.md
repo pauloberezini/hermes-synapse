@@ -83,6 +83,8 @@ Limits:
 
 `approval_decisions` is a per-tenant chain (`backend/decision_log.py`). Each `entry_hash` covers tenant, request, event, actor, roles, auth method, action, `payload_hash`, `bundle_hash`, reason, timestamp, and `prev_hash`. Genesis `prev_hash` is 64 zeros.
 
+Actor identifiers and free text are masked **before** hashing (`backend/decision_log.py`: `chain_subject`, `mask_chain_text`, then `PIIGuard`). Email-like values in `actor_subject`, `action_name`, `reason`, `auth_method`, and `actor_roles` look like `o***@domain`. `tenant_id` is not masked. Existing rows are not rewritten. Exports and the signed bundle show the stored (masked) values.
+
 SQLite and Postgres triggers abort `UPDATE`/`DELETE` on `approval_decisions` and `UPDATE` on `approval_evidence` (`backend/database.py`). `DELETE` on evidence is allowed so a request can cascade. `/decisions/verify` then reports `evidence missing`.
 
 <figure class="shot">
@@ -136,7 +138,7 @@ Exit 0 prints `ok checked=N head=H`. Exit 1 prints `FAIL seq=N <reason>`. A miss
 
 - Dashboard login is a 6-digit OTP (5 minute TTL, single use, hashed in the database, 5 failed attempts lock the code out). It is sent on Telegram and, in development, written to `backend/data/.current_otp` (mode `0600`). The plaintext code is not written to logs (`backend/auth.py`).
 - Local OTP sessions are stored as SHA-256 token hashes in `auth_sessions` (12h sliding TTL, logout sets `revoked_at`) so they survive restarts and work across replicas.
-- Optional `JWT_SECRET` enables HS256 JWT sessions (`alg=none` is rejected). Roles: admin > editor > operator > viewer.
+- Optional `JWT_SECRET` enables HS256 JWT sessions (`alg=none` is rejected). Roles come from the user record (admin > editor > operator > viewer). Tokens without a roles claim are viewer (read-only). Set `HERMES_OWNER_EMAIL` so the instance owner is admin. Authorization is pluggable: unset `HERMES_AUTHZ_PROVIDER` uses that built-in hierarchy; a named provider is loaded from the `hermes.authz_providers` entry-point group.
 - Child tools = child skills ∩ parent skills. Auto-hire uses the same cap (`backend/agent_factory.py`).
 - `BudgetGuard` enforces per-session and global USD caps before LLM calls.
 

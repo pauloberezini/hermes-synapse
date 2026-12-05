@@ -38,12 +38,26 @@ def principal_from_token(token: str) -> Principal:
     Raises:
         ValueError: If the token cannot be authenticated.
     """
-    from backend.auth import active_sessions, decode_jwt_payload, get_user_roles
+    from backend.auth import (
+        _fetch_session,
+        _session_row_live,
+        active_sessions,
+        decode_jwt_payload,
+        get_user_roles,
+    )
 
+    row = _fetch_session(token)
+    if row is not None and _session_row_live(row):
+        return Principal(
+            subject=str(row.get("subject") or "local-admin"),
+            roles=tuple(get_user_roles(token)),
+            tenant_id="default",
+            auth_method="otp",
+        )
     if token in active_sessions:
         return Principal(
             subject="local-admin",
-            roles=("admin", "owner"),
+            roles=tuple(get_user_roles(token)),
             tenant_id="default",
             auth_method="otp",
         )

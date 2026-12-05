@@ -16,7 +16,7 @@ from urllib.parse import quote
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.auth import create_session
+from backend.auth import create_session, ensure_user
 from backend.database import get_chat_history, save_message
 from backend.main import app, websocket_endpoint
 
@@ -40,14 +40,22 @@ def _sign_jwt(payload: dict, secret: str) -> str:
 
 def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    sub = f"ws-{role}"
+    ensure_user(sub, role=role, email=f"{sub}@example.test")
     now = int(time.time())
     return _sign_jwt(
-        {"sub": f"ws-{role}", "roles": [role], "exp": now + 3600},
+        {"sub": sub, "roles": [role], "exp": now + 3600},
         _JWT_SECRET,
     )
 
 
 def _client() -> TestClient:
+    from backend.auth import _MIGRATION_FLAG
+    from backend.database import set_setting
+
+    # TestClient lifespan calls init_db(); without this flag the one-time
+    # upgrade migration would demote users seeded by the test to viewer.
+    set_setting(_MIGRATION_FLAG, "1")
     return TestClient(app)
 
 
@@ -114,6 +122,14 @@ def test_viewer_chat_message_is_denied_without_agent_or_history(monkeypatch: pyt
     assert not any(marker in (m.get("content") or "") for m in after)
 
 
+def test_operator_jwt_is_operator_from_users_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.auth import check_rbac_permission, get_user_roles
+
+    token = _jwt_for("operator", monkeypatch)
+    assert get_user_roles(token) == ["operator"]
+    assert check_rbac_permission(token, "operator") is True
+
+
 @pytest.mark.parametrize("role", ["operator", "editor", "admin"])
 def test_operator_and_up_chat_message_runs_agent(role: str, monkeypatch: pytest.MonkeyPatch) -> None:
     token = _jwt_for(role, monkeypatch)
@@ -151,6 +167,26 @@ def test_viewer_read_only_socket_still_receives_init(monkeypatch: pytest.MonkeyP
             assert "config" in init
             ws.send_json({"type": "ping"})
             ws.send_json({"type": "subscribe"})
+
+
+def test_jwt_roles_claim_does_not_grant_chat_when_db_says_viewer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RBAC-0: a roles claim is not a grant. DB viewer stays read-only on the socket."""
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    ensure_user("ws-claimed-admin", role="viewer", email="ws-claimed-admin@example.test")
+    now = int(time.time())
+    token = _sign_jwt(
+        {"sub": "ws-claimed-admin", "roles": ["admin"], "exp": now + 3600},
+        _JWT_SECRET,
+    )
+    with patch("backend.main.agent_instance.respond", new_callable=AsyncMock) as respond:
+        with _client() as client:
+            with _connect(client, token) as ws:
+                assert ws.receive_json()["type"] == "init"
+                ws.send_json({"type": "chat_message", "content": "should-not-run", "chat_id": "ws-claim"})
+                err = ws.receive_json()
+                assert err["type"] == "error"
+                assert err["code"] == "forbidden"
+    respond.assert_not_called()
 
 
 def test_local_admin_session_chat_message_still_works() -> None:

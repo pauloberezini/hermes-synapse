@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.auth import create_session
+from backend.auth import create_session, ensure_user
 from backend.main import app
 
 _JWT_SECRET = "get-side-effects-test-secret"
@@ -36,9 +36,11 @@ def _sign_jwt(payload: dict, secret: str) -> str:
 
 def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    sub = f"get-{role}"
+    ensure_user(sub, role=role, email=f"{sub}@example.test")
     now = int(time.time())
     return _sign_jwt(
-        {"sub": f"get-{role}", "roles": [role], "exp": now + 3600},
+        {"sub": sub, "roles": [role], "exp": now + 3600},
         _JWT_SECRET,
     )
 
@@ -74,6 +76,21 @@ def test_audit_key_post_below_admin_is_403_and_does_not_create(
 ) -> None:
     path = _point_key(tmp_path, monkeypatch)
     token = _jwt_for(role, monkeypatch)
+    resp = _client(token).post("/api/governance/audit/key")
+    assert resp.status_code == 403
+    assert not path.exists()
+
+
+def test_jwt_roles_claim_does_not_create_audit_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RBAC-0: a roles claim is not a grant. DB viewer cannot POST the audit key."""
+    path = _point_key(tmp_path, monkeypatch)
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    ensure_user("get-claimed-admin", role="viewer", email="get-claimed-admin@example.test")
+    now = int(time.time())
+    token = _sign_jwt(
+        {"sub": "get-claimed-admin", "roles": ["admin"], "exp": now + 3600},
+        _JWT_SECRET,
+    )
     resp = _client(token).post("/api/governance/audit/key")
     assert resp.status_code == 403
     assert not path.exists()

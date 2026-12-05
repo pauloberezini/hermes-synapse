@@ -22,7 +22,7 @@ The evidence bundle design is already written in `docs/specs/approval-evidence-b
 | Description | `gate_tool` | `description=action_name`. It only repeats the tool name. |
 | REST | `backend/main.py` L853–871 | `GET /api/governance/approvals`, `GET …/count`, `POST …/{id}/resolve`. Behind the global Bearer middleware (`auth_middleware`, L232). |
 | UI | `frontend/src/components/ApprovalsModal.tsx` | Exists, but `App.tsx` never imports it. |
-| Identity | `backend/auth.py` | Local OTP session → roles `["admin"]`, no subject. HS256 JWT → roles from `roles` / `realm_access.roles` / `groups`. `ROLE_HIERARCHY` admin 100 > editor 50 > operator 30 > viewer 10. `check_rbac_permission` exists, but no route calls it. |
+| Identity | `backend/auth.py` | Roles come from the user record via `authorize()`. Sign-in by code uses the owner row when `HERMES_OWNER_EMAIL` is set; otherwise the first unpinned OTP user is admin. HS256 JWT subjects are looked up in `users` (a roles claim is not a grant). `ROLE_HIERARCHY` admin 100 > editor 50 > operator 30 > viewer 10. Mutating routes call `check_rbac_permission`. |
 | Resolver identity | `ApprovalQueue.resolve` | Only `resolver_note` is stored. **Who** approved is not recorded. |
 | Tenancy | none | No `tenant_id` anywhere. |
 | MCP | `backend/mcp_client.py` | Client only. Config in `backend/data/mcp_config.json`. Tools are registered into `TOOLS_SCHEMA` when the server connects. No read/write split. |

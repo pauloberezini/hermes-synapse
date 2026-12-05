@@ -26,7 +26,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from backend.agent import agent_instance
-from backend.auth import create_session
+from backend.auth import create_session, ensure_user
 from backend.main import app
 
 _JWT_SECRET = "rbac-remaining-write-test-secret"
@@ -55,6 +55,7 @@ GATED_WRITE_ROLES: dict[tuple[str, str], str] = {
     ("POST", "/api/obsidian/sync"): "editor",
     ("POST", "/api/obsidian/notes"): "editor",
     ("DELETE", "/api/obsidian/note"): "editor",
+    ("PUT", "/api/users/{user_id}/role"): "admin",
     # Admin: config, agent control, marketplace, mesh, activity purge.
     ("POST", "/api/config"): "admin",
     ("POST", "/api/settings"): "admin",
@@ -127,9 +128,11 @@ def _sign_jwt(payload: dict, secret: str) -> str:
 
 def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch, sub: str | None = None) -> str:
     monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    sub = sub or f"user-{role}"
+    ensure_user(sub, role=role, email=f"{sub}@example.test")
     now = int(time.time())
     return _sign_jwt(
-        {"sub": sub or f"user-{role}", "roles": [role], "exp": now + 3600},
+        {"sub": sub, "roles": [role], "exp": now + 3600},
         _JWT_SECRET,
     )
 
@@ -273,6 +276,8 @@ def _request_kwargs(method: str, path: str) -> dict[str, Any]:
         params = {"path": "t.md"}
     elif path == "/api/mcp/servers":
         json_body = {"name": "rbac-probe", "command": "true", "args": [], "env": {}}
+    elif method == "PUT" and "/users/" in path and path.endswith("/role"):
+        json_body = {"role": "viewer"}
     kwargs: dict[str, Any] = {}
     if json_body is not None:
         kwargs["json"] = json_body
@@ -894,6 +899,21 @@ def test_parse_pdf_editor_jwt_reaches_parser(monkeypatch: pytest.MonkeyPatch):
     )
     assert response.status_code != 403
     assert response.status_code != 401
+
+
+def test_jwt_roles_claim_does_not_grant_admin_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RBAC-0: a roles claim is not a grant. DB viewer cannot POST /api/config."""
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    ensure_user("claimed-admin-write", role="viewer", email="claimed-admin-write@example.test")
+    now = int(time.time())
+    token = _sign_jwt(
+        {"sub": "claimed-admin-write", "roles": ["admin"], "exp": now + 3600},
+        _JWT_SECRET,
+    )
+    original_prompt = agent_instance.system_prompt
+    response = _client(token).post("/api/config", json={"system_prompt": "should-not-land"})
+    assert response.status_code == 403
+    assert agent_instance.system_prompt == original_prompt
 
 
 def test_local_admin_session_still_writes_config_and_tasks() -> None:
