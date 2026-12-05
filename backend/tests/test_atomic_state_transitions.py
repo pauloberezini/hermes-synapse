@@ -16,17 +16,20 @@ from backend.mesh import AgentMeshRouter
 N_WORKERS = 20
 
 
-def _postgres_url() -> str:
-    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
-    require = os.environ.get("HERMES_REQUIRE_POSTGRES_TESTS", "").strip().lower() in (
+def _postgres_required() -> bool:
+    return os.environ.get("HERMES_REQUIRE_POSTGRES_TESTS", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
+
+
+def _postgres_url() -> str:
+    url = os.environ.get("HERMES_TEST_POSTGRES_URL", "").strip()
     if url:
         return url
-    if require:
-        pytest.fail("HERMES_TEST_POSTGRES_URL is required when HERMES_REQUIRE_POSTGRES_TESTS=1")
+    if _postgres_required():
+        pytest.fail("HERMES_TEST_POSTGRES_URL is required when HERMES_REQUIRE_POSTGRES_TESTS is set")
     pytest.skip("HERMES_TEST_POSTGRES_URL not set")
 
 
@@ -56,7 +59,7 @@ def _backend(kind: str):
     if kind == "sqlite":
         yield
         return
-    if os.environ.get("HERMES_REQUIRE_POSTGRES_TESTS") != "1":
+    if not _postgres_required():
         pytest.skip("set HERMES_REQUIRE_POSTGRES_TESTS=1 to run against postgres")
 
     import backend.database as db_mod

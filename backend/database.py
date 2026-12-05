@@ -953,7 +953,7 @@ def install_atomic_state_schema(cursor) -> None:
             scope TEXT NOT NULL,
             period TEXT NOT NULL,
             session_id TEXT NOT NULL,
-            reserved_usd REAL NOT NULL DEFAULT 0,
+            reserved_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
             PRIMARY KEY (scope, period, session_id)
         )
     """)

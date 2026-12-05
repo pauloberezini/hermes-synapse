@@ -154,23 +154,42 @@ class LifecycleManager:
     @staticmethod
     def install_skill(skill_id: str) -> Dict[str, Any]:
         """Mark skill as installed and create installation record."""
-        from backend.database import _rowcount
+        from backend.database import (
+            DatabaseUnavailable,
+            _get_backend,
+            _wrap_db_failure,
+            db_is_down,
+        )
 
-        claimed = _rowcount(
-            "UPDATE marketplace_skills SET is_installed = 1 "
-            "WHERE id = ? AND COALESCE(is_installed, 0) = 0",
-            (skill_id,),
-        ) == 1
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
+
+        backend = _get_backend()
+        claimed = False
         try:
-            _execute("""
-                INSERT INTO marketplace_installations (id, skill_id, status)
-                VALUES (?, ?, 'active')
-                ON CONFLICT(id) DO UPDATE SET status = 'active', installed_at = CURRENT_TIMESTAMP
-            """, (skill_id, skill_id))
+            with backend.connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    backend.translate_placeholder(
+                        "UPDATE marketplace_skills SET is_installed = 1 "
+                        "WHERE id = ? AND COALESCE(is_installed, 0) = 0"
+                    ),
+                    (skill_id,),
+                )
+                claimed = cur.rowcount == 1
+                cur.execute(
+                    backend.translate_placeholder(
+                        "INSERT INTO marketplace_installations (id, skill_id, status) "
+                        "VALUES (?, ?, 'active') "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "status = 'active', installed_at = CURRENT_TIMESTAMP"
+                    ),
+                    (skill_id, skill_id),
+                )
+                conn.commit()
+        except DatabaseUnavailable:
+            raise
         except Exception as exc:
-            from backend.database import DatabaseUnavailable, _wrap_db_failure
-            if isinstance(exc, DatabaseUnavailable):
-                raise
             text = str(exc).lower()
             name = type(exc).__name__.lower()
             if "unique" not in text and "integrity" not in name:
@@ -178,6 +197,7 @@ class LifecycleManager:
                 if wrapped is not None:
                     raise wrapped from exc
                 raise
+            claimed = False
         if claimed:
             logger.info("Skill %s installed.", skill_id)
         skill = LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": True}
