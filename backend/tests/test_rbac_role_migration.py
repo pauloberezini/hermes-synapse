@@ -162,6 +162,64 @@ def test_unpinned_owner_logs_warning_with_masked_email_every_startup(monkeypatch
     assert text.count("uid-42") >= 2
 
 
+def _audit_blob() -> str:
+    rows = db_mod._execute("SELECT * FROM approval_decisions")
+    return " ".join(str(x) for row in rows for x in row)
+
+
+def test_role_audit_masks_email_like_ids_in_every_column(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, ensure_user, set_role
+
+    owner = "owner-audit@example.test"
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    ensure_user(owner, role="viewer", email=owner)
+    migrate_user_roles()
+    set_role(owner, "editor", actor=owner)
+    blob = _audit_blob()
+    assert owner not in blob
+    assert "o***@example.test" in blob
+    assert verify_chain().ok
+
+
+def test_migration_already_logged_uses_masked_reason(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, _migration_already_logged, ensure_user
+
+    owner = "owner-idem@example.test"
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    ensure_user(owner, role="viewer", email=owner)
+    migrate_user_roles()
+    assert _migration_already_logged(owner, "viewer", "admin") is True
+    before = _migration_audit_count()
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    migrate_user_roles()
+    assert _user_roles()[owner] == "admin"
+    assert _migration_audit_count() == before
+
+
+def test_migration_demotes_implicit_admin_and_audits(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, ensure_user
+
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner-implicit@example.test")
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    ensure_user("local-admin", role="admin")
+    migrate_user_roles()
+    assert (db_mod.get_user("local-admin") or {}).get("role") == "viewer"
+    rows = db_mod._execute(
+        "SELECT reason FROM approval_decisions WHERE event = 'ROLE_CHANGED' AND action_name = 'rbac.migrate'"
+    )
+    dumped = " ".join(str(r[0]) for r in rows)
+    assert "local-admin" in dumped
+    assert "admin->viewer" in dumped
+    assert "owner-implicit@example.test" not in dumped
+    assert verify_chain().ok
+
+
 def test_migration_audit_has_no_emails_and_names_user_ids(monkeypatch):
     from backend.auth import ensure_user
 

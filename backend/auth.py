@@ -279,6 +279,20 @@ def verify_otp(code: str) -> bool:
     return verify_otp_status(code) == "ok"
 
 
+def _resolve_otp_identity(subject: str, email: Optional[str]) -> tuple[str, Optional[str]]:
+    """Bind default OTP sign-in to the owner row when HERMES_OWNER_EMAIL is set."""
+    owner_email = _owner_email_env()
+    if not owner_email or subject != "local-admin":
+        return subject, email
+    from backend.database import get_user, get_user_by_email
+
+    found = get_user_by_email(owner_email) or get_user(owner_email)
+    if found:
+        return str(found.get("id") or owner_email), found.get("email") or owner_email
+    row = ensure_user(owner_email, email=owner_email)
+    return str(row.get("id") or owner_email), owner_email
+
+
 def create_session(
     ttl_seconds: int = SESSION_TTL_SECONDS,
     *,
@@ -286,6 +300,7 @@ def create_session(
     email: Optional[str] = None,
 ) -> str:
     """Generates a secure session token and persists its hash."""
+    subject, email = _resolve_otp_identity(subject, email)
     ensure_user(subject, email=email)
     _maybe_promote_otp_owner(subject, email)
     token = secrets.token_hex(32)
@@ -699,10 +714,18 @@ def _actor_label(actor: str) -> str:
     return actor
 
 
+def _audit_id(value: str) -> str:
+    """Mask email-like subjects/ids for the decision log. users.id is unchanged."""
+    raw = str(value or "").strip()
+    if "@" in raw:
+        return mask_email(raw)
+    return raw
+
+
 def _migration_already_logged(user_id: str, old_role: str, new_role: str) -> bool:
     from backend.database import _execute
 
-    needle = f"user={user_id} {old_role}->{new_role}"
+    needle = f"user={_audit_id(user_id)} {old_role}->{new_role}"
     rows = _execute(
         "SELECT reason FROM approval_decisions WHERE event = ? AND action_name = ?",
         ("ROLE_CHANGED", "rbac.migrate"),
@@ -724,8 +747,10 @@ def _audit_role_change(
 
     event = "ROLE_CHANGE_DENIED" if denied else "ROLE_CHANGED"
     action_name = "rbac.migrate" if migration else "rbac.set_role"
+    logged_target = _audit_id(target_id)
+    logged_actor = _audit_id(_actor_label(actor))
     payload: Dict[str, Any] = {
-        "user_id": target_id,
+        "user_id": logged_target,
         "old_role": old_role,
         "new_role": new_role,
     }
@@ -733,15 +758,15 @@ def _audit_role_change(
         payload["reason"] = "migration"
         if owner_selection:
             payload["owner_selection"] = owner_selection
-        reason = f"migration user={target_id} {old_role}->{new_role} via={owner_selection or 'earliest_user'}"
+        reason = f"migration user={logged_target} {old_role}->{new_role} via={owner_selection or 'earliest_user'}"
     elif denied:
-        reason = f"denied user={target_id} {old_role}->{new_role}"
+        reason = f"denied user={logged_target} {old_role}->{new_role}"
     else:
-        reason = f"user={target_id} {old_role}->{new_role}"
+        reason = f"user={logged_target} {old_role}->{new_role}"
     dl_append(
         event,
         request_id=0,
-        actor=_actor_label(actor),
+        actor=logged_actor,
         action_name=action_name,
         payload=payload,
         bundle_hash=None,

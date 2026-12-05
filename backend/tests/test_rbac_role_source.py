@@ -66,6 +66,20 @@ def test_jwt_without_roles_claim_is_viewer_and_write_is_403(monkeypatch):
     assert _post_upload(token).status_code == 403
 
 
+def test_jwt_roles_claim_still_403_when_owner_email_set(monkeypatch):
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner-claim@example.test")
+    monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
+    ensure_user("forged-admin", role="viewer", email="forged@example.test")
+    now = int(time.time())
+    token = _sign_jwt(
+        {"sub": "forged-admin", "roles": ["admin"], "exp": now + 3600},
+        _JWT_SECRET,
+    )
+    assert get_user_roles(token) == ["viewer"]
+    assert check_rbac_permission(token, "admin") is False
+    assert _post_upload(token).status_code == 403
+
+
 def test_jwt_roles_claim_is_ignored_when_db_says_viewer(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
     ensure_user("jwt-claimed-admin", role="viewer", email="claimed@example.test")
@@ -96,6 +110,65 @@ def test_otp_owner_is_admin():
     principal = principal_from_token(token)
     assert principal.subject == "local-admin"
     assert "admin" in principal.roles
+
+
+def test_otp_with_owner_email_is_admin_on_fresh_install(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, migrate_user_roles
+    from backend import database as db_mod
+
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner-f1@example.test")
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    token = create_session()
+    assert get_user_roles(token) == ["admin"]
+    assert check_rbac_permission(token, "admin") is True
+    principal = principal_from_token(token)
+    row = db_mod.get_user(principal.subject)
+    assert row is not None
+    assert (row.get("email") or "").lower() == "owner-f1@example.test"
+    assert row.get("role") == "admin"
+    assert principal.subject != "local-admin"
+
+
+def test_otp_stays_admin_after_upgrade_when_owner_email_set(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, migrate_user_roles
+    from backend import database as db_mod
+
+    ensure_user("local-admin", role="admin")
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner-upgrade@example.test")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    assert (db_mod.get_user("local-admin") or {}).get("role") == "viewer"
+    token = create_session()
+    assert get_user_roles(token) == ["admin"]
+    assert check_rbac_permission(token, "admin") is True
+    principal = principal_from_token(token)
+    assert (db_mod.get_user(principal.subject) or {}).get("role") == "admin"
+
+
+def test_otp_without_owner_email_keeps_first_unpinned_admin(monkeypatch):
+    monkeypatch.delenv("HERMES_OWNER_EMAIL", raising=False)
+    token = create_session()
+    assert get_user_roles(token) == ["admin"]
+    assert principal_from_token(token).subject == "local-admin"
+
+
+def test_demoting_owner_applies_to_otp_session(monkeypatch):
+    from backend.auth import _MIGRATION_FLAG, migrate_user_roles, set_role
+    from backend import database as db_mod
+
+    monkeypatch.setenv("HERMES_OWNER_EMAIL", "owner-demote@example.test")
+    db_mod._execute("DELETE FROM users")
+    db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
+    migrate_user_roles()
+    token = create_session()
+    principal = principal_from_token(token)
+    assert check_rbac_permission(token, "admin") is True
+    set_role(principal.subject, "viewer", actor="cli")
+    reset_in_memory_auth_state(token)
+    assert get_user_roles(token) == ["viewer"]
+    assert check_rbac_permission(token, "admin") is False
 
 
 def test_db_demotion_applies_within_cache_bound(monkeypatch):

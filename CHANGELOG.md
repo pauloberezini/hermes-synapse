@@ -16,6 +16,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 - `GET /api/uploads` returns an empty list when the directory is missing and does not create it.
 - `GET /api/models` already uses a 1-hour in-process cache; left unchanged.
 
+### 🛠️ Fixed
+- Owner sign-in by code keeps the admin role when HERMES_OWNER_EMAIL is set.
+
 ### 🔐 Sign-in
 - Fixed: an incorrect sign-in code no longer triggers repeated verification attempts.
 
