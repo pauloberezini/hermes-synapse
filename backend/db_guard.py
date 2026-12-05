@@ -159,6 +159,25 @@ def clear_status_ping_cache() -> None:
     _status_cached_ok = False
 
 
+def _apply_status_ping_result(ok: bool, gen: int) -> bool:
+    """Cache a ping unless a newer outage has opened the breaker.
+
+    A successful ping calls mark_db_up, which advances generation while
+    still up. That is not a stale result: keep the TTL cache.
+    """
+    global _status_cached_at, _status_cached_ok
+    from backend.database import db_guard_generation, db_is_down
+
+    if gen != db_guard_generation():
+        if db_is_down():
+            return False
+        if not ok:
+            return _status_cached_ok if _status_cached_at > 0 else True
+    _status_cached_at = time.monotonic()
+    _status_cached_ok = bool(ok)
+    return _status_cached_ok
+
+
 def _status_lock_for_loop() -> asyncio.Lock:
     global _status_lock, _status_lock_loop
     loop = asyncio.get_running_loop()
@@ -174,7 +193,7 @@ async def await_with_db_deadline(fn, /, *args, timeout=None):
         DatabaseUnavailable,
         db_guard_generation,
         db_is_down,
-        mark_db_down,
+        note_deadline_timeout,
     )
 
     if db_is_down():
@@ -189,8 +208,7 @@ async def await_with_db_deadline(fn, /, *args, timeout=None):
         )
     except asyncio.TimeoutError as exc:
         logger.warning("database lookup deadline exceeded")
-        if gen == db_guard_generation():
-            mark_db_down()
+        note_deadline_timeout(gen)
         raise DatabaseUnavailable("database unavailable") from exc
     except ExecutorFull as exc:
         raise DatabaseUnavailable("database unavailable") from exc
@@ -205,7 +223,7 @@ async def await_with_db_deadline(fn, /, *args, timeout=None):
 async def cached_status_ping() -> bool:
     """Single-flight ping with a short TTL so parallel /api/status share one probe."""
     global _status_cached_at, _status_cached_ok
-    from backend.database import db_guard_generation, db_is_down, mark_db_down, ping_db
+    from backend.database import db_guard_generation, db_is_down, note_deadline_timeout, ping_db
 
     if db_is_down():
         return False
@@ -228,8 +246,7 @@ async def cached_status_ping() -> bool:
             )
         except asyncio.TimeoutError:
             logger.warning("database ping timed out")
-            if gen == db_guard_generation():
-                mark_db_down()
+            note_deadline_timeout(gen)
             ok = False
         except ExecutorFull:
             ok = False
@@ -238,6 +255,4 @@ async def cached_status_ping() -> bool:
         except Exception as exc:
             logger.warning("database ping failed (%s)", type(exc).__name__)
             ok = False
-        _status_cached_at = time.monotonic()
-        _status_cached_ok = bool(ok)
-        return _status_cached_ok
+        return _apply_status_ping_result(bool(ok), gen)

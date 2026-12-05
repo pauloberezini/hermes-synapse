@@ -29,8 +29,12 @@ db_mod._backend = db_mod.SQLiteBackend()
 
 
 @pytest.fixture(scope="function", autouse=True)
-def reset_db_breaker_between_tests():
-    """Keep the DB-down cooldown from leaking across tests."""
+def reset_db_breaker_between_tests(clean_test_database):
+    """Keep the DB-down cooldown from leaking across tests.
+
+    Runs after the per-test SQLite re-init so a leftover thread from the
+    previous test cannot trip the breaker during init_db and then 503 this one.
+    """
     from backend.database import reset_db_breaker_for_tests
 
     reset_db_breaker_for_tests()
@@ -79,7 +83,12 @@ def clean_test_database():
         db_mod.reset_db_guard_for_tests()
     except Exception:
         pass
-    db_mod.init_db()
+    try:
+        db_mod.init_db()
+    except db_mod.DatabaseUnavailable:
+        db_mod.reset_db_breaker_for_tests()
+        db_mod.init_db()
+    db_mod.reset_db_breaker_for_tests()
     try:
         from backend.auth import _role_cache, init_authz_provider
         _role_cache.clear()
