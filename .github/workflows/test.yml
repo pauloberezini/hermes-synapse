@@ -207,7 +207,9 @@ jobs:
             uv pip freeze > /tmp/image-freeze.txt
           python3 scripts/check_image_lock.py /tmp/lock-export.txt /tmp/image-freeze.txt
           docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml exec -T backend \
-            python3 -c 'import shutil, sys; sys.exit(0 if shutil.which("git") else 1)'
+            python3 -c 'from zoneinfo import ZoneInfo; ZoneInfo("Asia/Jerusalem"); print("zoneinfo_ok")'
+          docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml exec -T backend \
+            git --version
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

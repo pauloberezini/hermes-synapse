@@ -41,3 +41,11 @@ def test_prod_dockerfile_syncs_from_lock_and_dev_quotes_pip_specs():
     assert '"psycopg[binary]>=3.1.0"' not in prod
     # Dev image still uses pip + constraints.txt; keep quoted specs.
     assert "-c /tmp/constraints.txt" in dev
+
+
+def test_e2e_ci_runs_zoneinfo_and_git_sanity_in_image():
+    workflow = (BACKEND.parent / ".github/workflows/test.yml").read_text()
+    assert "from zoneinfo import ZoneInfo" in workflow
+    assert 'ZoneInfo("Asia/Jerusalem")' in workflow
+    assert "git --version" in workflow
+    assert "check_image_lock.py" in workflow
