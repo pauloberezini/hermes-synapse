@@ -638,6 +638,17 @@ def test_chat_queue_overflow_sends_busy_without_side_effect() -> None:
                     await ws.send(
                         json.dumps({"type": "chat_message", "content": f"queued-{i}", "chat_id": chat_id})
                     )
+                probe = time.monotonic() + 0.4
+                while time.monotonic() < probe:
+                    try:
+                        raw = await asyncio.wait_for(
+                            ws.recv(), timeout=max(0.05, probe - time.monotonic())
+                        )
+                    except TimeoutError:
+                        break
+                    msg = json.loads(raw)
+                    if msg.get("type") == "error" and msg.get("code") == "busy":
+                        raise AssertionError("busy before the three waiting chats were accepted")
                 await ws.send(json.dumps({"type": "chat_message", "content": overflow, "chat_id": chat_id}))
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:

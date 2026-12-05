@@ -828,7 +828,14 @@ export default function App() {
               });
             }
           } else if (data.type === 'error') {
-            setIsGenerating(false);
+            if (data.code === 'busy') {
+              setMessages((prev) => [...prev, {
+                role: 'system',
+                content: 'Message not queued; chat is busy.',
+              }]);
+            } else {
+              setIsGenerating(false);
+            }
           }
         } catch (err) {
           console.error('Error parsing WS frame:', err);

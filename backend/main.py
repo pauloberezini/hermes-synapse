@@ -2526,7 +2526,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 if deadline is not None and time.time() >= deadline:
                     await _close_ws(WS_CLOSE_POLICY, "policy")
                     return "closed"
-                allowed = check_rbac_permission(token, required_role)
+                allowed = await await_with_db_deadline(
+                    check_rbac_permission, token, required_role, timeout=auth_lookup_timeout_s()
+                )
             except DatabaseUnavailable:
                 await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
                 return "closed"
@@ -2607,11 +2609,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
         async def _pump() -> None:
             while pending_chats and not closing:
-                item = pending_chats.popleft()
+                in_flight[:] = [t for t in in_flight if not t.done()]
+                item = pending_chats[0]
                 status = await _session_ok(item["required_role"])
                 if closing or status == "closed":
                     pending_chats.clear()
                     return
+                pending_chats.popleft()
                 if status == "forbidden":
                     try:
                         await websocket.send_text(json.dumps({
@@ -2632,6 +2636,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
         def _ensure_pump() -> None:
             nonlocal pump_task
+            in_flight[:] = [t for t in in_flight if not t.done()]
             if pump_task is None or pump_task.done():
                 pump_task = asyncio.create_task(_pump())
                 in_flight.append(pump_task)

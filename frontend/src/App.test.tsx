@@ -446,4 +446,31 @@ describe('App Component', () => {
     });
     expect(localStorage.getItem('jarvis_auth_token')).toBe('mock_token');
   });
+
+  it('keeps the generating HUD and shows a notice on busy overflow', async () => {
+    localStorage.setItem('jarvis_auth_token', 'mock_token');
+    stubAuthenticatedFetch();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Communication Link')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(typeof lastWs?.onclose).toBe('function');
+    });
+
+    const input = await screen.findByPlaceholderText(/Enter command or request for SYNAPSE/i);
+    fireEvent.change(input, { target: { value: 'hello' } });
+    const form = screen.getByRole('button', { name: /send/i }).closest('form');
+    if (!form) throw new Error('Form not found');
+    fireEvent.submit(form);
+    expect(screen.getByText(/COGNITIVE COMPILING/i)).toBeInTheDocument();
+
+    act(() => {
+      fireWs({ type: 'error', code: 'busy' });
+    });
+
+    expect(screen.getByText(/COGNITIVE COMPILING/i)).toBeInTheDocument();
+    expect(screen.getByText(/Message not queued; chat is busy/i)).toBeInTheDocument();
+  });
 });
