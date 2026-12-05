@@ -28,6 +28,16 @@ db_mod.DB_PATH = _temp_db_path
 db_mod._backend = db_mod.SQLiteBackend()
 
 
+@pytest.fixture(scope="function", autouse=True)
+def reset_db_breaker_between_tests():
+    """Keep the DB-down cooldown from leaking across tests."""
+    from backend.database import reset_db_breaker_for_tests
+
+    reset_db_breaker_for_tests()
+    yield
+    reset_db_breaker_for_tests()
+
+
 def _assert_test_db_isolation() -> None:
     """Hard guardrail: abort immediately if tests attempt to run against a production database."""
     url = os.environ.get("DATABASE_URL", "").strip()

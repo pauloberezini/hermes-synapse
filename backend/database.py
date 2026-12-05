@@ -53,6 +53,8 @@ _SQL_NEEDLES = (
     "not null",
     "datatype mismatch",
     "has no column",
+    "database is locked",
+    "database is busy",
 )
 
 
@@ -163,8 +165,6 @@ class SQLiteBackend(DatabaseBackend):
 
     @contextmanager
     def connect(self):
-        if db_is_down():
-            raise DatabaseUnavailable("database unavailable")
         try:
             conn = _get_conn()
         except DatabaseUnavailable:
@@ -206,11 +206,15 @@ def _env_positive_int(name: str, default: int, minimum: int = 1) -> int:
     return value
 
 
-def _postgres_connect_args() -> dict:
-    """psycopg/psycopg2 connect_args: fail a down DB in a few seconds, not minutes."""
+def _postgres_connect_args(timeout_s: float | None = None) -> dict:
+    """psycopg/psycopg2 connect_args. timeout_s bounds auth/session lookups (int seconds)."""
     connect_timeout = _env_positive_int("HERMES_DB_CONNECT_TIMEOUT_S", 3)
     # ponytail: 3s statement_timeout; raise HERMES_DB_STATEMENT_TIMEOUT_MS if exports stall
     statement_ms = _env_positive_int("HERMES_DB_STATEMENT_TIMEOUT_MS", 3000)
+    if timeout_s is not None:
+        bounded = max(0.5, float(timeout_s))
+        connect_timeout = max(1, min(connect_timeout, max(1, int(bounded))))
+        statement_ms = max(1, min(statement_ms, int(bounded * 1000)))
     return {
         "connect_timeout": connect_timeout,
         "options": f"-c statement_timeout={statement_ms}",
@@ -267,6 +271,7 @@ class PostgresBackend(DatabaseBackend):
             except ImportError:
                 pass
 
+        self._url = url
         try:
             self._engine = create_engine(url, **_postgres_engine_kwargs())
         except (ImportError, ModuleNotFoundError) as e:
@@ -275,13 +280,32 @@ class PostgresBackend(DatabaseBackend):
                 "Install with: pip install sqlalchemy psycopg[binary]"
             ) from e
 
+    def _connect_raw(self):
+        bound = lookup_timeout_s()
+        if bound is None:
+            return self._engine.raw_connection()
+        args = _postgres_connect_args(timeout_s=bound)
+        dsn = str(self._url).replace("postgresql+psycopg2://", "postgresql://").replace(
+            "postgresql+psycopg://", "postgresql://"
+        )
+        connect_kwargs = {
+            "connect_timeout": int(args["connect_timeout"]),
+            "options": args["options"],
+        }
+        try:
+            import psycopg2
+            return psycopg2.connect(dsn, **connect_kwargs)
+        except ImportError:
+            import psycopg
+            return psycopg.connect(dsn, connect_timeout=int(args["connect_timeout"]), options=args["options"])
+
     @contextmanager
     def connect(self):
         """Yield a psycopg2 raw connection from the SQLAlchemy pool."""
         if db_is_down():
             raise DatabaseUnavailable("database unavailable")
         try:
-            raw_conn = self._engine.raw_connection()
+            raw_conn = self._connect_raw()
         except DatabaseUnavailable:
             raise
         except Exception as exc:
@@ -404,6 +428,27 @@ def _get_backend() -> DatabaseBackend:
 
 _down_until = 0.0
 _guard_generation = 0
+_lookup_timeout = threading.local()
+
+
+def db_guard_generation() -> int:
+    return _guard_generation
+
+
+@contextmanager
+def bound_lookup_timeout(timeout_s: float):
+    """Bound connect/statement time for one auth/session/user lookup (this thread)."""
+    prev = getattr(_lookup_timeout, "value", None)
+    _lookup_timeout.value = float(timeout_s)
+    try:
+        yield
+    finally:
+        _lookup_timeout.value = prev
+
+
+def lookup_timeout_s() -> float | None:
+    value = getattr(_lookup_timeout, "value", None)
+    return float(value) if value is not None else None
 
 
 def db_cooldown_s() -> float:
@@ -461,15 +506,20 @@ def ping_db() -> bool:
         return True
     except Exception as exc:
         logger.warning("database ping failed (%s)", type(exc).__name__)
-        if gen == _guard_generation:
+        if gen == _guard_generation and is_connectivity_error(exc):
             mark_db_down()
         return False
 
 
-def reset_db_guard_for_tests() -> None:
+def reset_db_breaker_for_tests() -> None:
+    """Clear the process-wide DB-down cooldown. Does not replace executors."""
     global _down_until, _guard_generation
     _guard_generation += 1
     _down_until = 0.0
+
+
+def reset_db_guard_for_tests() -> None:
+    reset_db_breaker_for_tests()
     try:
         from backend.db_guard import reset_executors_for_tests
         reset_executors_for_tests()

@@ -196,6 +196,7 @@ def test_slow_pre_tool_does_not_block_status(monkeypatch):
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
+    server._hermes_thread = thread
     thread.start()
     try:
         deadline = time.monotonic() + 5
@@ -230,7 +231,7 @@ def test_slow_pre_tool_does_not_block_status(monkeypatch):
         assert status_resp.json()["status"] == "online"
         poster.join(timeout=SLOW_S + 3)
     finally:
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 def test_unroutable_postgres_connect_fails_fast(monkeypatch):
@@ -291,6 +292,7 @@ def _start_uvicorn():
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
+    server._hermes_thread = thread
     thread.start()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -302,6 +304,13 @@ def _start_uvicorn():
     else:
         pytest.fail("uvicorn did not start")
     return server, port
+
+
+def _stop_uvicorn(server):
+    server.should_exit = True
+    thread = getattr(server, "_hermes_thread", None)
+    if thread is not None:
+        thread.join(timeout=2)
 
 
 def test_paused_pool_connection_pre_tool_denies_within_deadline(monkeypatch):
@@ -384,7 +393,7 @@ def test_parallel_pre_tool_and_status_stay_under_healthcheck(monkeypatch):
                 assert body["db"] == "down"
                 assert body["status"] == "online"
     finally:
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 def test_breaker_instant_deny_then_recovers_without_restart(monkeypatch):
@@ -588,7 +597,7 @@ def test_overload_deny_does_not_trip_breaker(monkeypatch):
         assert database.db_is_down() is False
     finally:
         release.set()
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 def test_healthy_50_pre_tool_and_20_status_no_false_db_deny(monkeypatch):
@@ -620,7 +629,7 @@ def test_healthy_50_pre_tool_and_20_status_no_false_db_deny(monkeypatch):
                     assert _decision(body) == "allow", _deny_reason(body)
         assert false_denies == 0, f"{false_denies}/50 false database-unreachable denies"
     finally:
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 def test_parallel_status_single_flight_one_ping(monkeypatch):
@@ -652,7 +661,7 @@ def test_parallel_status_single_flight_one_ping(monkeypatch):
         assert downs == 0, f"{downs}/20 false db:down"
         assert calls["n"] == 1, f"expected single-flight ping, got {calls['n']}"
     finally:
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 def test_pause_unpause_then_healthy_burst_no_false_deny(monkeypatch):
@@ -708,7 +717,7 @@ def test_pause_unpause_then_healthy_burst_no_false_deny(monkeypatch):
                 false_denies += 1
         assert false_denies == 0, f"{false_denies}/50 false denies after unpause"
     finally:
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 @pytest.mark.asyncio
@@ -809,7 +818,7 @@ def test_executor_reset_queued_requests_are_200_deny(monkeypatch):
             assert _decision(body) == "deny"
     finally:
         release.set()
-        server.should_exit = True
+        _stop_uvicorn(server)
 
 
 def _b64url(data: bytes) -> str:
@@ -1001,6 +1010,132 @@ def test_auth_503_recovers_without_restart(monkeypatch):
     viewer_up = viewer_client.post("/api/tasks", json=TASK_BODY)
     assert viewer_up.status_code == 403, viewer_up.text
     assert "role" in viewer_up.text.lower()
+
+
+def test_non_connectivity_session_lookup_does_not_trip_breaker(monkeypatch):
+    """Integrity/locked lookup errors deny this request only; the next one still works."""
+    from backend import database
+    from backend.auth import create_session
+
+    token = create_session()
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    original = database.get_auth_session
+    boom = {"on": True}
+
+    def _boom(*_a, **_k):
+        if boom["on"]:
+            raise sqlite3.OperationalError("database is locked")
+        return original(*_a, **_k)
+
+    monkeypatch.setattr("backend.database.get_auth_session", _boom)
+    resp = client.get("/api/config")
+    _assert_db_unavailable(resp)
+    assert "system_prompt" not in resp.text
+    assert database.db_is_down() is False
+
+    boom["on"] = False
+    recovered = client.get("/api/config")
+    assert recovered.status_code == 200, recovered.text
+    assert "system_prompt" in recovered.json()
+    assert database.db_is_down() is False
+
+
+def test_non_connectivity_role_lookup_does_not_trip_breaker(monkeypatch):
+    from backend import database
+
+    token = _jwt_for("editor", monkeypatch)
+    _arm_db_deadline(monkeypatch)
+    client = _session_client(token)
+    original = database.get_user
+    boom = {"on": True}
+
+    def _boom(*_a, **_k):
+        if boom["on"]:
+            raise sqlite3.IntegrityError("UNIQUE constraint failed: users.id")
+        return original(*_a, **_k)
+
+    monkeypatch.setattr("backend.database.get_user", _boom)
+    resp = client.post("/api/tasks", json=TASK_BODY)
+    _assert_db_unavailable(resp)
+    assert database.db_is_down() is False
+
+    boom["on"] = False
+    recovered = client.post("/api/tasks", json=TASK_BODY)
+    assert recovered.status_code not in (401, 503), recovered.text
+    assert recovered.status_code in (200, 201), recovered.text
+    assert database.db_is_down() is False
+
+
+def test_sqlite_busy_is_not_a_connectivity_error():
+    from backend.database import is_connectivity_error
+
+    assert is_connectivity_error(sqlite3.OperationalError("database is locked")) is False
+    assert is_connectivity_error(sqlite3.OperationalError("database is busy")) is False
+    assert is_connectivity_error(sqlite3.OperationalError("could not connect to server")) is True
+
+
+def test_first_auth_request_when_db_unreachable_under_2s(monkeypatch):
+    """First request after the DB is unreachable must finish in under 2s (client built first)."""
+    from backend import database
+    from backend.auth import create_session
+
+    token = create_session()
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", "3.2")
+    monkeypatch.setenv("HERMES_DB_CONNECT_TIMEOUT_S", "3")
+    monkeypatch.setenv("HERMES_DB_STATEMENT_TIMEOUT_MS", "3000")
+    monkeypatch.setenv("HERMES_DB_DOWN_COOLDOWN_S", COOLDOWN_ENV)
+    monkeypatch.setattr(database.SQLiteBackend, "connect", _blocking_connect(PAUSE_S))
+    monkeypatch.setattr(database, "_get_conn", lambda *_a, **_k: (_ for _ in ()).throw(
+        sqlite3.OperationalError("paused")
+    ))
+    client = _session_client(token)
+    t0 = time.monotonic()
+    resp = client.get("/api/config")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, elapsed
+    _assert_db_unavailable(resp)
+
+
+def test_auth_lookup_timeout_caps_postgres_connect_args(monkeypatch):
+    pytest.importorskip("sqlalchemy")
+    from backend import database
+    from backend.db_guard import auth_lookup_timeout_s
+
+    monkeypatch.setenv("HERMES_DB_CONNECT_TIMEOUT_S", "3")
+    monkeypatch.setenv("HERMES_GATEWAY_DB_DEADLINE_S", "3.2")
+    monkeypatch.setenv("HERMES_DB_STATEMENT_TIMEOUT_MS", "3000")
+    timeout = auth_lookup_timeout_s()
+    assert timeout < 2.0
+    args = database._postgres_connect_args(timeout_s=timeout)
+    assert 1 <= int(args["connect_timeout"]) <= int(timeout)
+    assert f"statement_timeout={int(timeout * 1000)}" in args["options"]
+
+
+def test_authenticate_request_principal_error_is_unauthenticated(monkeypatch, caplog):
+    from backend.auth import authenticate_request, create_session
+
+    token = create_session()
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("principal boom secret-user@example.test")
+
+    monkeypatch.setattr("backend.identity.principal_from_token", _boom)
+    with caplog.at_level("WARNING", logger="hermes.auth"):
+        ok, principal = authenticate_request(token)
+    assert ok is False
+    assert principal is None
+    text = caplog.text
+    assert "RuntimeError" in text
+    assert "secret-user@example.test" not in text
+    assert "principal boom" not in text
+
+    client = _session_client(token)
+    monkeypatch.setattr("backend.identity.principal_from_token", _boom)
+    resp = client.get("/api/config")
+    assert resp.status_code == 401, resp.text
+    assert "system_prompt" not in resp.text
+    assert "role" not in resp.text.lower() or "unauthorized" in resp.text.lower()
 
 
 def test_unclassified_session_lookup_error_is_503_not_allow(monkeypatch):

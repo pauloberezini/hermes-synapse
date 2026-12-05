@@ -88,6 +88,12 @@ def gateway_db_deadline_s() -> float:
     return _env_float("HERMES_GATEWAY_DB_DEADLINE_S", 3.2, 0.5, 4.0)
 
 
+def auth_lookup_timeout_s() -> float:
+    """Connect/statement bound for session and user lookups. Always under 2s."""
+    connect = _env_float("HERMES_DB_CONNECT_TIMEOUT_S", 3.0, 0.5, 10.0)
+    return min(connect, gateway_db_deadline_s(), 1.5)
+
+
 def status_ping_deadline_s() -> float:
     return _env_float("HERMES_STATUS_DB_DEADLINE_S", 3.0, 0.5, 3.5)
 
@@ -162,21 +168,29 @@ def _status_lock_for_loop() -> asyncio.Lock:
     return _status_lock
 
 
-async def await_with_db_deadline(fn, /, *args):
+async def await_with_db_deadline(fn, /, *args, timeout=None):
     """Run sync DB-backed work off the event loop; fail closed on timeout or a dead pool."""
-    from backend.database import DatabaseUnavailable, db_is_down, mark_db_down
+    from backend.database import (
+        DatabaseUnavailable,
+        db_guard_generation,
+        db_is_down,
+        mark_db_down,
+    )
 
     if db_is_down():
         raise DatabaseUnavailable("database unavailable")
+    gen = db_guard_generation()
+    limit = gateway_db_deadline_s() if timeout is None else float(timeout)
     loop = asyncio.get_running_loop()
     try:
         return await asyncio.wait_for(
             loop.run_in_executor(get_gateway_db_executor(), fn, *args),
-            timeout=gateway_db_deadline_s(),
+            timeout=limit,
         )
     except asyncio.TimeoutError as exc:
         logger.warning("database lookup deadline exceeded")
-        mark_db_down()
+        if gen == db_guard_generation():
+            mark_db_down()
         raise DatabaseUnavailable("database unavailable") from exc
     except ExecutorFull as exc:
         raise DatabaseUnavailable("database unavailable") from exc
@@ -191,7 +205,7 @@ async def await_with_db_deadline(fn, /, *args):
 async def cached_status_ping() -> bool:
     """Single-flight ping with a short TTL so parallel /api/status share one probe."""
     global _status_cached_at, _status_cached_ok
-    from backend.database import db_is_down, mark_db_down, ping_db
+    from backend.database import db_guard_generation, db_is_down, mark_db_down, ping_db
 
     if db_is_down():
         return False
@@ -205,6 +219,7 @@ async def cached_status_ping() -> bool:
             return _status_cached_ok
         if db_is_down():
             return False
+        gen = db_guard_generation()
         try:
             loop = asyncio.get_running_loop()
             ok = await asyncio.wait_for(
@@ -213,7 +228,8 @@ async def cached_status_ping() -> bool:
             )
         except asyncio.TimeoutError:
             logger.warning("database ping timed out")
-            mark_db_down()
+            if gen == db_guard_generation():
+                mark_db_down()
             ok = False
         except ExecutorFull:
             ok = False

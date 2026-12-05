@@ -133,7 +133,7 @@ def _reraise_if_db_unavailable(exc: BaseException) -> None:
 
 
 def _fetch_session(token: str) -> Optional[Dict[str, Any]]:
-    from backend.database import DatabaseUnavailable, db_is_down, get_auth_session, mark_db_down
+    from backend.database import DatabaseUnavailable, db_is_down, get_auth_session
 
     if db_is_down():
         raise DatabaseUnavailable("database unavailable")
@@ -143,7 +143,6 @@ def _fetch_session(token: str) -> Optional[Dict[str, Any]]:
         raise
     except Exception as e:
         _reraise_if_db_unavailable(e)
-        mark_db_down()
         raise DatabaseUnavailable("database unavailable") from e
 
 
@@ -352,28 +351,33 @@ def validate_session(token: str) -> bool:
 
 def authenticate_request(token: str):
     """Session/JWT check plus principal lookup. Raises DatabaseUnavailable if the DB is down."""
-    from backend.database import DatabaseUnavailable, db_is_down
+    from backend.database import DatabaseUnavailable, bound_lookup_timeout, db_is_down
+    from backend.db_guard import auth_lookup_timeout_s
 
     if db_is_down():
         raise DatabaseUnavailable("database unavailable")
-    if not validate_session(token):
-        return False, None
-    try:
-        from backend.identity import principal_from_token
-        return True, principal_from_token(token)
-    except DatabaseUnavailable:
-        raise
-    except Exception:
-        return True, None
+    with bound_lookup_timeout(auth_lookup_timeout_s()):
+        if not validate_session(token):
+            return False, None
+        try:
+            from backend.identity import principal_from_token
+            return True, principal_from_token(token)
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            logger.warning("principal lookup failed (%s)", type(exc).__name__)
+            return False, None
 
 
 def database_unavailable_response():
-    """Neutral HTTP 503 for a down database. Never a role-based 403."""
-    from fastapi.responses import JSONResponse
-    from backend.database import db_cooldown_s, db_is_down, mark_db_down
+    """Neutral HTTP 503 for a down database. Never a role-based 403.
 
-    if not db_is_down():
-        mark_db_down()
+    Does not trip the process-wide breaker; only connectivity/timeout paths
+    call mark_db_down so a one-off lookup error cannot 503 later requests.
+    """
+    from fastapi.responses import JSONResponse
+    from backend.database import db_cooldown_s
+
     return JSONResponse(
         status_code=503,
         content={"detail": "database unavailable"},
@@ -490,8 +494,6 @@ def _role_for_subject(user_id: str) -> str:
         raise
     except Exception as e:
         _reraise_if_db_unavailable(e)
-        from backend.database import mark_db_down
-        mark_db_down()
         raise DatabaseUnavailable("database unavailable") from e
     role = str((user or {}).get("role") or "viewer").lower()
     if role not in ROLE_HIERARCHY:

@@ -276,8 +276,10 @@ async def auth_middleware(request: Request, call_next):
     if db_is_down():
         return database_unavailable_response()
     try:
-        from backend.db_guard import await_with_db_deadline
-        ok, principal = await await_with_db_deadline(authenticate_request, token)
+        from backend.db_guard import auth_lookup_timeout_s, await_with_db_deadline
+        ok, principal = await await_with_db_deadline(
+            authenticate_request, token, timeout=auth_lookup_timeout_s()
+        )
     except DatabaseUnavailable:
         return database_unavailable_response()
     if not ok:
@@ -2401,7 +2403,7 @@ async def websocket_endpoint(websocket: WebSocket):
     token = websocket.query_params.get("token")
     from backend.auth import authenticate_request, check_rbac_permission
     from backend.database import DatabaseUnavailable, db_is_down
-    from backend.db_guard import await_with_db_deadline
+    from backend.db_guard import auth_lookup_timeout_s, await_with_db_deadline
 
     async def _deny_ws(*, policy: bool = False):
         await websocket.accept()
@@ -2411,7 +2413,9 @@ async def websocket_endpoint(websocket: WebSocket):
         await _deny_ws(policy=True)
         return
     try:
-        ok, _principal = await await_with_db_deadline(authenticate_request, token)
+        ok, _principal = await await_with_db_deadline(
+            authenticate_request, token, timeout=auth_lookup_timeout_s()
+        )
     except DatabaseUnavailable:
         await _deny_ws()
         return
@@ -2461,7 +2465,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 if required_role is None:
                     continue
                 try:
-                    ok, _principal = await await_with_db_deadline(authenticate_request, token)
+                    ok, _principal = await await_with_db_deadline(
+                        authenticate_request, token, timeout=auth_lookup_timeout_s()
+                    )
                     if not ok:
                         await websocket.close(code=1008)
                         return
