@@ -289,6 +289,30 @@ def test_request_level_db_error_closes_try_again_without_breaker(monkeypatch: py
     assert db_is_down() is False
 
 
+def test_session_expiry_lookup_deadline_closes_try_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = create_session()
+    calls = {"n": 0}
+
+    def _slow(_token: str):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            time.sleep(8)
+        return int(time.time()) + 3600
+
+    monkeypatch.setattr("backend.auth.session_known_expiry", _slow)
+    monkeypatch.setattr("backend.db_guard.auth_lookup_timeout_s", lambda: 0.4)
+
+    with patch("backend.main.agent_instance.respond", new_callable=AsyncMock) as respond:
+        with _client() as client:
+            with _connect(client, token) as ws:
+                assert ws.receive_json()["type"] == "init"
+                started = time.monotonic()
+                ws.send_json({"type": "chat_message", "content": "nope", "chat_id": "ws-exp-deadline"})
+                _expect_close(ws, WS_CLOSE_TRY_AGAIN)
+                assert time.monotonic() - started < 3.0
+    respond.assert_not_called()
+
+
 def test_policy_close_logs_enum_without_pii(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     token = _jwt_for("operator", monkeypatch, sub="ws-sess-log")
     clock = {"t": time.time()}

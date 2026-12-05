@@ -5,7 +5,12 @@ import App from './App';
 // Mock WebSockets
 let lastWs: MockWebSocket | null = null;
 class MockWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
   url: string;
+  readyState = MockWebSocket.OPEN;
   onopen: (() => void) | null = null;
   onclose: ((event?: { code: number; reason: string }) => void) | null = null;
   onmessage: ((event: any) => void) | null = null;
@@ -410,5 +415,35 @@ describe('App Component', () => {
     expect(screen.queryByText(/Secure Access Link/i)).not.toBeInTheDocument();
     expect(localStorage.getItem('jarvis_auth_token')).toBe('mock_token');
     expect(screen.getAllByText('Communication Link').length).toBeGreaterThan(0);
+  });
+
+  it('clears the generating HUD when the socket closes with try-again code 1013', async () => {
+    localStorage.setItem('jarvis_auth_token', 'mock_token');
+    stubAuthenticatedFetch();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Communication Link')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(typeof lastWs?.onclose).toBe('function');
+    });
+
+    const input = await screen.findByPlaceholderText(/Enter command or request for SYNAPSE/i);
+    fireEvent.change(input, { target: { value: 'hello' } });
+    const form = screen.getByRole('button', { name: /send/i }).closest('form');
+    if (!form) throw new Error('Form not found');
+    fireEvent.submit(form);
+
+    expect(screen.getByText(/COGNITIVE COMPILING/i)).toBeInTheDocument();
+
+    act(() => {
+      lastWs?.onclose?.({ code: 1013, reason: '' });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/COGNITIVE COMPILING/i)).not.toBeInTheDocument();
+    });
+    expect(localStorage.getItem('jarvis_auth_token')).toBe('mock_token');
   });
 });

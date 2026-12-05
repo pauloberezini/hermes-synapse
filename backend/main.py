@@ -2498,7 +2498,9 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.send_text(json.dumps(init_payload, default=json_serial, ensure_ascii=False))
 
         try:
-            deadline_box = [session_known_expiry(token)]
+            deadline_box = [await await_with_db_deadline(
+                session_known_expiry, token, timeout=auth_lookup_timeout_s()
+            )]
         except DatabaseUnavailable:
             await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
             return
@@ -2512,7 +2514,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     await _close_ws(WS_CLOSE_POLICY, "policy")
                     return "closed"
                 try:
-                    fresh = session_known_expiry(token)
+                    fresh = await await_with_db_deadline(
+                        session_known_expiry, token, timeout=auth_lookup_timeout_s()
+                    )
                     if fresh is not None:
                         deadline_box[0] = fresh
                 except DatabaseUnavailable:

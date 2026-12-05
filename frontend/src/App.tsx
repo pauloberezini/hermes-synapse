@@ -643,6 +643,7 @@ export default function App() {
 
       ws.onclose = (event) => {
         setIsConnected(false);
+        setIsGenerating(false);
         if (event && event.code === 1008) {
           localStorage.removeItem('jarvis_auth_token');
           window.dispatchEvent(new Event('jarvis-unauthorized'));
