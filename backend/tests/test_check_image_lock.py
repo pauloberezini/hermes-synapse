@@ -108,6 +108,67 @@ def test_skips_pins_whose_markers_do_not_match_linux_311() -> None:
     assert errors == []
 
 
+def test_selects_cffi_20_on_cpython_311() -> None:
+    check = _mod()
+    errors = check.diff_pins(
+        lock_text=(
+            "cffi==2.0.0 ; python_full_version < '3.15' or platform_python_implementation == 'PyPy'\n"
+            "cffi==2.1.1 ; python_full_version >= '3.15' and platform_python_implementation != 'PyPy'\n"
+        ),
+        image_text="cffi==2.0.0\n",
+    )
+    assert errors == []
+
+
+def test_selects_soupsieve_fork_for_python_311_slim() -> None:
+    """python:3.11-slim is >=3.11.5; soupsieve 4.x is not installable below that."""
+    check = _mod()
+    errors = check.diff_pins(
+        lock_text=(
+            "soupsieve==2.10 ; python_full_version < '3.11.5'\n"
+            "soupsieve==4.1.4 ; python_full_version >= '3.11.5'\n"
+        ),
+        image_text="soupsieve==4.1.4\n",
+    )
+    assert errors == []
+
+
+def test_prod_lock_export_meets_image_cve_floors() -> None:
+    import subprocess
+
+    export = subprocess.check_output(
+        [
+            "uv",
+            "export",
+            "--frozen",
+            "--no-hashes",
+            "--no-dev",
+            "--group",
+            "postgres",
+            "--no-annotate",
+            "--no-header",
+            "--no-emit-project",
+            "--directory",
+            str(_ROOT / "backend"),
+        ],
+        text=True,
+    )
+    check = _mod()
+    pins, unparsed = check.parse_pins(export)
+    assert not unparsed
+    floors = {
+        "cryptography": (50, 0, 0),
+        "pillow": (13, 0, 0),
+        "filelock": (4, 2, 1),
+        "oauthlib": (4, 0, 1),
+        "soupsieve": (4, 0, 0),
+    }
+    for name, floor in floors.items():
+        have = tuple(int(p) for p in pins[name].split(".")[:3])
+        assert have >= floor, f"{name}=={pins[name]} below {floor}"
+    assert "opentelemetry-api" not in pins
+
+
 def test_empty_lock_export_fails() -> None:
     check = _mod()
     errors = check.diff_pins(lock_text="# header only\n", image_text="fastapi==0.136.3\n")

@@ -25,10 +25,12 @@ IGNORE = frozenset(
 _PIN = re.compile(r"^([A-Za-z0-9_.-]+?)(?:\[[^\]]+\])?==([^;\s]+)(?:\s*;\s*(.*))?$")
 
 # python:3.11-slim on linux/amd64 (compose E2E / prod image).
+# Use patch >=3.11.5 so forks like soupsieve 4.x (requires-python >=3.11.5) match the image.
 _MARKER_ENV = {
     "sys_platform": "linux",
     "platform_machine": "x86_64",
     "implementation_name": "cpython",
+    "platform_python_implementation": "CPython",
     "platform_system": "Linux",
     "os_name": "posix",
     "extra": "",
@@ -71,7 +73,7 @@ class _Ver:
 
 
 _MARKER_ENV["python_version"] = _Ver("3.11")
-_MARKER_ENV["python_full_version"] = _Ver("3.11.0")
+_MARKER_ENV["python_full_version"] = _Ver("3.11.5")
 
 
 def _norm_name(name: str) -> str:
