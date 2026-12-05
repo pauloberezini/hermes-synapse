@@ -1108,7 +1108,9 @@ def test_auth_lookup_timeout_caps_postgres_connect_args(monkeypatch):
     timeout = auth_lookup_timeout_s()
     assert timeout < 2.0
     args = database._postgres_connect_args(timeout_s=timeout)
-    assert 1 <= int(args["connect_timeout"]) <= int(timeout)
+    # libpq integer seconds; values below 2 are treated as 2 — pass 2 explicitly.
+    assert args["connect_timeout"] == 2
+    assert args["tcp_user_timeout"] == 2000
     assert f"statement_timeout={int(timeout * 1000)}" in args["options"]
 
 

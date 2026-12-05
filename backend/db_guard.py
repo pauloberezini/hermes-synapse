@@ -174,7 +174,7 @@ async def await_with_db_deadline(fn, /, *args, timeout=None):
         DatabaseUnavailable,
         db_guard_generation,
         db_is_down,
-        mark_db_down,
+        note_deadline_timeout,
     )
 
     if db_is_down():
@@ -189,8 +189,7 @@ async def await_with_db_deadline(fn, /, *args, timeout=None):
         )
     except asyncio.TimeoutError as exc:
         logger.warning("database lookup deadline exceeded")
-        if gen == db_guard_generation():
-            mark_db_down()
+        note_deadline_timeout(gen)
         raise DatabaseUnavailable("database unavailable") from exc
     except ExecutorFull as exc:
         raise DatabaseUnavailable("database unavailable") from exc
@@ -205,7 +204,7 @@ async def await_with_db_deadline(fn, /, *args, timeout=None):
 async def cached_status_ping() -> bool:
     """Single-flight ping with a short TTL so parallel /api/status share one probe."""
     global _status_cached_at, _status_cached_ok
-    from backend.database import db_guard_generation, db_is_down, mark_db_down, ping_db
+    from backend.database import db_guard_generation, db_is_down, note_deadline_timeout, ping_db
 
     if db_is_down():
         return False
@@ -228,8 +227,7 @@ async def cached_status_ping() -> bool:
             )
         except asyncio.TimeoutError:
             logger.warning("database ping timed out")
-            if gen == db_guard_generation():
-                mark_db_down()
+            note_deadline_timeout(gen)
             ok = False
         except ExecutorFull:
             ok = False

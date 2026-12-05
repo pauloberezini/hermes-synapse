@@ -19,6 +19,9 @@ class DatabaseUnavailable(Exception):
     """Database cannot be reached. HTTP/WS layers must fail closed (503 / deny)."""
 
 
+# libpq connect_timeout is integer seconds; values below 2 are treated as 2.
+_LIBPQ_MIN_CONNECT_TIMEOUT_S = 2
+
 _CONNECTIVITY_NEEDLES = (
     "could not connect",
     "connection refused",
@@ -28,7 +31,6 @@ _CONNECTIVITY_NEEDLES = (
     "connection reset",
     "paused",
     "the database system is",
-    "remaining connection slots",
     "ssl syscall",
     "could not translate host",
     "name or service not known",
@@ -40,8 +42,21 @@ _CONNECTIVITY_NEEDLES = (
     "disk i/o error",
     "connection already closed",
     "connection is closed",
+)
+_NOT_CONNECTIVITY_NEEDLES = (
+    "queuepool",
+    "pool limit",
     "canceling statement",
+    "cancelling statement",
     "querycanceled",
+    "statement timeout",
+    "lock timeout",
+    "deadlock detected",
+    "could not serialize",
+    "serialization failure",
+    "decision chain busy",
+    "remaining connection slots",
+    "too many connections",
 )
 _SQL_NEEDLES = (
     "syntax",
@@ -56,24 +71,71 @@ _SQL_NEEDLES = (
     "database is locked",
     "database is busy",
 )
+_CONNECT_LEVEL_NEEDLES = (
+    "connection refused",
+    "could not connect",
+    "timeout expired",
+    "connection timed out",
+    "could not translate host",
+    "name or service not known",
+    "network is unreachable",
+    "paused",
+)
+
+
+def is_request_db_error(exc: BaseException) -> bool:
+    """Pool/statement/lock failures: fail this request, do not mark the DB down."""
+    if isinstance(exc, DatabaseUnavailable):
+        return False
+    name = type(exc).__name__.lower()
+    if name in ("querycanceled", "chainlocktimeout"):
+        return True
+    module = getattr(type(exc), "__module__", "") or ""
+    if "sqlalchemy" in module and name == "timeouterror":
+        return True
+    text = str(exc).lower()
+    return any(needle in text for needle in _NOT_CONNECTIVITY_NEEDLES)
 
 
 def is_connectivity_error(exc: BaseException) -> bool:
-    """True for connection/timeout failures, not for SQL constraint or syntax errors."""
+    """True only for a dead listener: refused/reset, DNS, server closed, connect timeout.
+
+    QueuePool checkout timeouts, statement_timeout / QueryCanceled, lock
+    timeouts, serialization errors, and ChainLockTimeout are not connectivity.
+    """
     if isinstance(exc, DatabaseUnavailable):
         return True
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return True
+    name = type(exc).__name__.lower()
+    if name in ("querycanceled", "chainlocktimeout"):
+        return False
+    module = getattr(type(exc), "__module__", "") or ""
+    if "sqlalchemy" in module and name == "timeouterror":
+        return False
     orig = getattr(exc, "orig", None)
-    if orig is not None and orig is not exc and is_connectivity_error(orig):
-        return True
+    if orig is not None and orig is not exc:
+        if is_request_db_error(orig):
+            return False
+        if is_connectivity_error(orig):
+            return True
     text = str(exc).lower()
+    if any(needle in text for needle in _NOT_CONNECTIVITY_NEEDLES):
+        return False
     if any(needle in text for needle in _SQL_NEEDLES):
         return False
+    if isinstance(exc, ConnectionError):
+        return True
+    if isinstance(exc, TimeoutError):
+        return any(needle in text for needle in ("connection timed out", "timeout expired"))
     if any(needle in text for needle in _CONNECTIVITY_NEEDLES):
         return True
-    name = type(exc).__name__.lower()
     return "interface" in name or "disconnection" in name
+
+
+def _is_connect_level_failure(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    if any(needle in text for needle in _NOT_CONNECTIVITY_NEEDLES):
+        return False
+    return any(needle in text for needle in _CONNECT_LEVEL_NEEDLES)
 
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "hermes.db")
@@ -165,23 +227,25 @@ class SQLiteBackend(DatabaseBackend):
 
     @contextmanager
     def connect(self):
+        gen = _guard_generation
         try:
             conn = _get_conn()
         except DatabaseUnavailable:
             raise
         except Exception as exc:
-            if is_connectivity_error(exc):
-                mark_db_down()
-                raise DatabaseUnavailable("database unavailable") from exc
+            wrapped = _wrap_db_failure(exc, gen, backend=self)
+            if wrapped is not None:
+                raise wrapped from exc
             raise
         try:
             yield conn
+            mark_db_up()
         except DatabaseUnavailable:
             raise
         except Exception as exc:
-            if is_connectivity_error(exc):
-                mark_db_down()
-                raise DatabaseUnavailable("database unavailable") from exc
+            wrapped = _wrap_db_failure(exc, gen, backend=self)
+            if wrapped is not None:
+                raise wrapped from exc
             raise
         finally:
             conn.close()
@@ -207,13 +271,29 @@ def _env_positive_int(name: str, default: int, minimum: int = 1) -> int:
 
 
 def _postgres_connect_args(timeout_s: float | None = None) -> dict:
-    """psycopg/psycopg2 connect_args. timeout_s bounds auth/session lookups (int seconds)."""
-    connect_timeout = _env_positive_int("HERMES_DB_CONNECT_TIMEOUT_S", 3)
+    """psycopg/psycopg2 connect_args.
+
+    libpq connect_timeout is integer seconds and values below 2 are treated as 2.
+    Auth lookup is bounded to 1.5s; we still pass connect_timeout=2 (and
+    tcp_user_timeout=2000ms) instead of int(1.5)==1, which made the first
+    request ~1s via tcp_user_timeout=1000. statement_timeout follows the
+    caller bound in milliseconds.
+    """
+    connect_timeout = max(
+        _LIBPQ_MIN_CONNECT_TIMEOUT_S,
+        _env_positive_int("HERMES_DB_CONNECT_TIMEOUT_S", 3),
+    )
     # ponytail: 3s statement_timeout; raise HERMES_DB_STATEMENT_TIMEOUT_MS if exports stall
     statement_ms = _env_positive_int("HERMES_DB_STATEMENT_TIMEOUT_MS", 3000)
     if timeout_s is not None:
         bounded = max(0.5, float(timeout_s))
-        connect_timeout = max(1, min(connect_timeout, max(1, int(bounded))))
+        if bounded < _LIBPQ_MIN_CONNECT_TIMEOUT_S:
+            connect_timeout = _LIBPQ_MIN_CONNECT_TIMEOUT_S
+        else:
+            connect_timeout = max(
+                _LIBPQ_MIN_CONNECT_TIMEOUT_S,
+                min(connect_timeout, int(bounded)),
+            )
         statement_ms = max(1, min(statement_ms, int(bounded * 1000)))
     return {
         "connect_timeout": connect_timeout,
@@ -291,31 +371,78 @@ class PostgresBackend(DatabaseBackend):
         connect_kwargs = {
             "connect_timeout": int(args["connect_timeout"]),
             "options": args["options"],
+            "tcp_user_timeout": int(args["tcp_user_timeout"]),
         }
         try:
+            import psycopg2
+            return psycopg2.connect(dsn, **connect_kwargs)
+        except TypeError:
+            connect_kwargs.pop("tcp_user_timeout", None)
             import psycopg2
             return psycopg2.connect(dsn, **connect_kwargs)
         except ImportError:
             import psycopg
             return psycopg.connect(dsn, connect_timeout=int(args["connect_timeout"]), options=args["options"])
 
+    def probe_liveness(self) -> bool:
+        """Unpooled SELECT 1 with a short TCP timeout. Does not use the QueuePool."""
+        args = _postgres_connect_args(timeout_s=_LIBPQ_MIN_CONNECT_TIMEOUT_S)
+        dsn = str(self._url).replace("postgresql+psycopg2://", "postgresql://").replace(
+            "postgresql+psycopg://", "postgresql://"
+        )
+        connect_kwargs = {
+            "connect_timeout": int(args["connect_timeout"]),
+            "options": "-c statement_timeout=500",
+            "tcp_user_timeout": 500,
+        }
+        conn = None
+        try:
+            try:
+                import psycopg2
+                conn = psycopg2.connect(dsn, **connect_kwargs)
+            except TypeError:
+                connect_kwargs.pop("tcp_user_timeout", None)
+                import psycopg2
+                conn = psycopg2.connect(dsn, **connect_kwargs)
+            except ImportError:
+                import psycopg
+                conn = psycopg.connect(
+                    dsn,
+                    connect_timeout=int(args["connect_timeout"]),
+                    options="-c statement_timeout=500",
+                )
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            return True
+        except Exception:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     @contextmanager
     def connect(self):
         """Yield a psycopg2 raw connection from the SQLAlchemy pool."""
         if db_is_down():
             raise DatabaseUnavailable("database unavailable")
+        gen = _guard_generation
         try:
             raw_conn = self._connect_raw()
         except DatabaseUnavailable:
             raise
         except Exception as exc:
-            if is_connectivity_error(exc):
-                mark_db_down()
-                raise DatabaseUnavailable("database unavailable") from exc
+            wrapped = _wrap_db_failure(exc, gen, backend=self)
+            if wrapped is not None:
+                raise wrapped from exc
             raise
         try:
             yield raw_conn
             raw_conn.commit()
+            mark_db_up()
         except DatabaseUnavailable:
             raise
         except Exception as exc:
@@ -323,9 +450,9 @@ class PostgresBackend(DatabaseBackend):
                 raw_conn.rollback()
             except Exception:
                 pass
-            if is_connectivity_error(exc):
-                mark_db_down()
-                raise DatabaseUnavailable("database unavailable") from exc
+            wrapped = _wrap_db_failure(exc, gen, backend=self)
+            if wrapped is not None:
+                raise wrapped from exc
             raise
         finally:
             raw_conn.close()
@@ -429,6 +556,9 @@ def _get_backend() -> DatabaseBackend:
 _down_until = 0.0
 _guard_generation = 0
 _lookup_timeout = threading.local()
+_probe_lock = threading.Lock()
+_probe_result: tuple[float, bool] | None = None
+_PROBE_TTL_S = 0.2
 
 
 def db_guard_generation() -> int:
@@ -455,6 +585,9 @@ def db_cooldown_s() -> float:
     return float(_env_positive_int("HERMES_DB_DOWN_COOLDOWN_S", 3, minimum=1))
 
 
+_dispose_threads: list[threading.Thread] = []
+
+
 def invalidate_db_pool() -> None:
     """Drop pooled sockets without blocking the caller (paused TCP close can hang)."""
     engine = getattr(_backend, "_engine", None)
@@ -472,18 +605,37 @@ def invalidate_db_pool() -> None:
         except Exception as exc:
             logger.warning("database pool dispose failed (%s)", type(exc).__name__)
 
-    threading.Thread(target=_dispose, daemon=True, name="hermes-db-dispose").start()
+    thread = threading.Thread(target=_dispose, daemon=True, name="hermes-db-dispose")
+    _dispose_threads.append(thread)
+    thread.start()
 
 
 def mark_db_down() -> None:
     """Fail-closed: skip the DB for a short cooldown and drop pooled sockets."""
-    global _down_until, _guard_generation
+    global _down_until, _guard_generation, _probe_result
     _guard_generation += 1
     _down_until = time.monotonic() + db_cooldown_s()
+    _probe_result = (time.monotonic(), False)
     invalidate_db_pool()
     try:
-        from backend.db_guard import abandon_hung_db_workers
+        from backend.db_guard import abandon_hung_db_workers, clear_status_ping_cache
         abandon_hung_db_workers()
+        clear_status_ping_cache()
+    except Exception:
+        pass
+
+
+def mark_db_up() -> None:
+    """Clear the breaker and status cache after a confirmed success."""
+    global _down_until, _guard_generation, _probe_result
+    was_down = _down_until != 0.0
+    _down_until = 0.0
+    _probe_result = (time.monotonic(), True)
+    if was_down:
+        _guard_generation += 1
+    try:
+        from backend.db_guard import clear_status_ping_cache
+        clear_status_ping_cache()
     except Exception:
         pass
 
@@ -492,30 +644,140 @@ def db_is_down() -> bool:
     return time.monotonic() < _down_until
 
 
+def _probe_select_1() -> bool:
+    """Fresh connection + SELECT 1. Does not check out of QueuePool."""
+    backend = _backend
+    if backend is None:
+        return False
+    probe = getattr(backend, "probe_liveness", None)
+    if probe is not None:
+        return bool(probe())
+    conn = None
+    try:
+        conn = _get_conn()
+        cur = conn.execute("SELECT 1")
+        cur.fetchone()
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _probe_db_reachable() -> bool:
+    """Single-flight liveness probe so a burst does not stampede the listener."""
+    global _probe_result
+    with _probe_lock:
+        now = time.monotonic()
+        if _probe_result is not None and now - _probe_result[0] < _PROBE_TTL_S:
+            return _probe_result[1]
+        ok = _probe_select_1()
+        _probe_result = (time.monotonic(), ok)
+        return ok
+
+
+def note_connectivity_failure(
+    exc: BaseException,
+    *,
+    gen: int | None = None,
+    backend: Optional["DatabaseBackend"] = None,
+) -> bool:
+    """Trip the breaker only for a confirmed outage.
+
+    Connect-level failures (refused, DNS, connect timeout) are themselves the
+    confirmation. Other connectivity-shaped errors need a single-flight unpooled
+    SELECT 1 so a killed session or a misclassified timeout cannot 503 everyone.
+    A stale backend (replaced after the caller started) must not trip.
+    """
+    if backend is not None and backend is not _backend:
+        return db_is_down()
+    start_gen = _guard_generation if gen is None else gen
+    if start_gen != _guard_generation:
+        return db_is_down()
+    if isinstance(exc, DatabaseUnavailable):
+        return db_is_down()
+    if not is_connectivity_error(exc):
+        return False
+    if db_is_down():
+        return True
+    if _is_connect_level_failure(exc) or not _probe_db_reachable():
+        if backend is not None and backend is not _backend:
+            return db_is_down()
+        if start_gen != _guard_generation:
+            return db_is_down()
+        mark_db_down()
+        return True
+    return False
+
+
+def note_deadline_timeout(gen: int | None = None) -> bool:
+    """asyncio/gateway deadline: trip only if an independent probe also fails."""
+    if gen is not None and gen != _guard_generation:
+        return db_is_down()
+    if db_is_down():
+        return True
+    if not _probe_db_reachable():
+        if gen is not None and gen != _guard_generation:
+            return db_is_down()
+        mark_db_down()
+        return True
+    return False
+
+
+def _wrap_db_failure(
+    exc: BaseException,
+    gen: int | None = None,
+    backend: Optional["DatabaseBackend"] = None,
+) -> Optional[DatabaseUnavailable]:
+    if isinstance(exc, DatabaseUnavailable):
+        return exc
+    if is_connectivity_error(exc):
+        note_connectivity_failure(exc, gen=gen, backend=backend)
+        return DatabaseUnavailable("database unavailable")
+    if is_request_db_error(exc):
+        return DatabaseUnavailable("database unavailable")
+    return None
+
+
 def ping_db() -> bool:
-    """Cheap liveness probe. Never raises; False on any connect/query error."""
+    """Cheap unpooled liveness probe. Never raises; False on any connect/query error."""
     if db_is_down():
         return False
     gen = _guard_generation
     try:
-        backend = _get_backend()
-        with backend.connect() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT 1")
-            cur.fetchone()
-        return True
+        ok = _probe_select_1()
+        if ok:
+            mark_db_up()
+            return True
+        if gen == _guard_generation:
+            note_connectivity_failure(OSError("could not connect to server"), gen=gen)
+        return False
     except Exception as exc:
         logger.warning("database ping failed (%s)", type(exc).__name__)
         if gen == _guard_generation and is_connectivity_error(exc):
-            mark_db_down()
+            note_connectivity_failure(exc, gen=gen)
         return False
 
 
 def reset_db_breaker_for_tests() -> None:
     """Clear the process-wide DB-down cooldown. Does not replace executors."""
-    global _down_until, _guard_generation
+    global _down_until, _guard_generation, _probe_result
     _guard_generation += 1
     _down_until = 0.0
+    _probe_result = None
+    pending = list(_dispose_threads)
+    _dispose_threads.clear()
+    for thread in pending:
+        thread.join(timeout=0.5)
+    try:
+        from backend.db_guard import clear_status_ping_cache
+        clear_status_ping_cache()
+    except Exception:
+        pass
 
 
 def reset_db_guard_for_tests() -> None:
@@ -530,8 +792,16 @@ def reset_db_guard_for_tests() -> None:
 def _set_backend_for_tests(backend: Optional[DatabaseBackend]) -> None:
     """Test-only hook to inject or reset the backend singleton."""
     global _backend, _schema_initialized
+    old = _backend
     _backend = backend
     _schema_initialized = False
+    reset_db_breaker_for_tests()
+    engine = getattr(old, "_engine", None) if old is not None and old is not backend else None
+    if engine is not None:
+        try:
+            engine.dispose()
+        except Exception:
+            pass
 
 
 def install_approval_decisions(cursor) -> None:
@@ -698,9 +968,9 @@ def _execute(sql: str, params: tuple = ()) -> list:
     except DatabaseUnavailable:
         raise
     except Exception as exc:
-        if is_connectivity_error(exc):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from exc
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
         raise
 
 
@@ -717,9 +987,9 @@ def _executemany(sql: str, params_list: list) -> None:
     except DatabaseUnavailable:
         raise
     except Exception as exc:
-        if is_connectivity_error(exc):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from exc
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
         raise
 
 
@@ -731,9 +1001,9 @@ def _lastrowid(sql: str, params: tuple = ()) -> Optional[int]:
     except DatabaseUnavailable:
         raise
     except Exception as exc:
-        if is_connectivity_error(exc):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from exc
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
         raise
 
 
@@ -782,9 +1052,9 @@ def _rowcount(sql: str, params: tuple = ()) -> int:
     except DatabaseUnavailable:
         raise
     except Exception as exc:
-        if is_connectivity_error(exc):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from exc
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
         raise
 
 # ---------------------------------------------------------------------------
@@ -1982,9 +2252,9 @@ def save_message(session_id: str, role: str, content: str, cost_usd: float = 0.0
     except DatabaseUnavailable:
         raise
     except Exception as e:
-        if is_connectivity_error(e):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from e
+        wrapped = _wrap_db_failure(e)
+        if wrapped is not None:
+            raise wrapped from e
         logger.error(f"Error saving message: {e}")
         return None
 
@@ -2022,9 +2292,9 @@ def get_chat_history(session_id: str, limit: int = 20) -> List[Dict[str, Any]]:
     except DatabaseUnavailable:
         raise
     except Exception as e:
-        if is_connectivity_error(e):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from e
+        wrapped = _wrap_db_failure(e)
+        if wrapped is not None:
+            raise wrapped from e
         logger.error(f"Error retrieving chat history: {e}")
         return []
 
@@ -2131,9 +2401,9 @@ def clear_chat_history(session_id: str):
     except DatabaseUnavailable:
         raise
     except Exception as e:
-        if is_connectivity_error(e):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from e
+        wrapped = _wrap_db_failure(e)
+        if wrapped is not None:
+            raise wrapped from e
         logger.error(f"Error clearing chat history: {e}")
 
 def match_failure_marker(text: str, markers: Any) -> Optional[str]:
@@ -2315,9 +2585,9 @@ def get_decision_logs(limit: int = 100) -> List[Dict[str, Any]]:
     except DatabaseUnavailable:
         raise
     except Exception as e:
-        if is_connectivity_error(e):
-            mark_db_down()
-            raise DatabaseUnavailable("database unavailable") from e
+        wrapped = _wrap_db_failure(e)
+        if wrapped is not None:
+            raise wrapped from e
         logger.error(f"Error retrieving decision logs: {e}")
         return []
 
