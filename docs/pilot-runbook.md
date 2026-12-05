@@ -29,6 +29,8 @@ Validated on Ubuntu 24.04.5 LTS, 4 vCPU, 15 GiB RAM, 254 GiB disk. Docker Engine
 | Images | backend **1.12 GiB** (`007ff9b`; was 1.37 GiB on `4432e7b` before FIX/grpc/scipy were dropped), sandbox **1.53 GiB**, frontend **74 MiB**, Postgres 16-alpine **295 MiB**, Qdrant v1.13.2 **189 MiB** (~3.2 GiB total) | **20 GiB** free for images + first-build cache (~3 GiB) + volumes |
 | Volumes (idle, first boot) | Postgres **49 MiB**, Qdrant **210 MiB**, backend **82 KiB**, sandbox empty | Grows with RAG documents and sandbox files |
 
+Backend image Python packages come from `backend/uv.lock` (`uv sync --frozen --no-dev --group postgres`). CI fails if the image freeze drifts from the lock. To bump one package: `cd backend && uv lock --upgrade-package <name>`, then rebuild. `backend/constraints.txt` is only for the dev Dockerfile.
+
 `docker stats` after first boot (`4432e7b`):
 
 ```text

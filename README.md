@@ -414,6 +414,17 @@ See [ROADMAP.md](ROADMAP.md) for the full specification.
 
 ---
 
+## Python dependencies
+
+The backend image and `uv run pytest` install from `backend/uv.lock`. CI (`e2e-smoke`) fails if the image freeze does not match that lock. To bump one package:
+
+```bash
+cd backend
+uv lock --upgrade-package fastapi   # then commit uv.lock
+```
+
+`backend/constraints.txt` is only for `backend/Dockerfile.dev` (OTel pins). Do not `pip install` unpinned specs into the production image.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

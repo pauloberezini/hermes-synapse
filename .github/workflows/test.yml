@@ -35,6 +35,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v3
         with:
+          version: "0.13.13"
           enable-cache: true
 
       - name: Set up Python
@@ -43,7 +44,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --dev --group postgres
+        run: uv sync --frozen --dev --group postgres
 
       - name: Check OpenTelemetry constraints
         working-directory: ${{ github.workspace }}
@@ -54,7 +55,8 @@ jobs:
           grep -qx 'opentelemetry-sdk==1.45.3' backend/constraints.txt
           grep -qx 'opentelemetry-instrumentation-fastapi==0.66b3' backend/constraints.txt
           grep -q 'opentelemetry-api==1.45.3' backend/pyproject.toml
-          grep -F -- '-c /tmp/constraints.txt' backend/Dockerfile
+          grep -F -- 'uv sync --frozen' backend/Dockerfile
+          grep -F -- 'ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af' backend/Dockerfile
           grep -F -- '-c /tmp/constraints.txt' backend/Dockerfile.dev
           grep -qx 'opentelemetry-api==1.45.3' sandbox/requirements.txt
           python3 - <<'PY'
@@ -190,11 +192,22 @@ jobs:
           printf 'HERMES_GATEWAY_BIND=%s\n' "$GW_IP" >> .env
           docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml up -d --force-recreate --wait backend
 
-      - name: Assert OpenTelemetry constraints in image
+      - name: Install uv (lock export for image check)
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.13.13"
+          enable-cache: true
+
+      - name: Assert image packages match uv.lock
         run: |
           set -euo pipefail
+          uv export --frozen --no-hashes --no-dev --group postgres --no-annotate --no-header --no-emit-project \
+            --directory backend > /tmp/lock-export.txt
           docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml exec -T backend \
-            python3 -c 'import importlib.metadata as m; v=m.version("opentelemetry-api"); assert v=="1.45.3", v; print("opentelemetry-api", v)'
+            uv pip freeze > /tmp/image-freeze.txt
+          python3 scripts/check_image_lock.py /tmp/lock-export.txt /tmp/image-freeze.txt
+          docker compose -f docker-compose.yml -f docs/gateway/docker-compose.gateway-live.yml exec -T backend \
+            python3 -c 'import shutil, sys; sys.exit(0 if shutil.which("git") else 1)'
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

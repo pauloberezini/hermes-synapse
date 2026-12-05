@@ -19,7 +19,7 @@ def _pip_blocks(text: str) -> list[str]:
     return blocks
 
 
-def test_dockerfiles_quote_pip_version_specs_and_use_psycopg3():
+def test_prod_dockerfile_syncs_from_lock_and_dev_quotes_pip_specs():
     prod = (BACKEND / "Dockerfile").read_text()
     dev = (BACKEND / "Dockerfile.dev").read_text()
     for text in (prod, dev):
@@ -29,5 +29,15 @@ def test_dockerfiles_quote_pip_version_specs_and_use_psycopg3():
                     continue
                 spec = line.strip().rstrip("\\").strip()
                 assert spec.startswith('"') and spec.endswith('"'), spec
-    assert "psycopg2-binary" not in prod
-    assert '"psycopg[binary]>=3.1.0"' in prod
+    # Prod image installs from uv.lock (psycopg2-binary via --group postgres).
+    assert "uv sync --frozen" in prod
+    assert "uv.lock" in prod
+    assert "--no-dev" in prod
+    assert "--group postgres" in prod
+    assert "ghcr.io/astral-sh/uv:0.13.13" in prod
+    assert "git" in prod
+    assert "/app/.venv/bin" in prod
+    assert "RUN pip install" not in prod
+    assert '"psycopg[binary]>=3.1.0"' not in prod
+    # Dev image still uses pip + constraints.txt; keep quoted specs.
+    assert "-c /tmp/constraints.txt" in dev
