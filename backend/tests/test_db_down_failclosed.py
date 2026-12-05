@@ -32,6 +32,9 @@ PAUSE_S = 6.0
 DEADLINE_ENV = "1.2"
 DEADLINE_BUDGET_S = 1.7
 COOLDOWN_ENV = "1"
+# Cap must stay below DEADLINE_ENV so an untripped breaker still fails this test.
+# 0.5s is well under 1.2s and above CI TestClient/request noise that tripped 0.1s.
+INSTANT_DENY_S = 0.5
 
 
 def _client(token: str | None = CANARY) -> TestClient:
@@ -397,14 +400,16 @@ def test_breaker_instant_deny_then_recovers_without_restart(monkeypatch):
     first = _client().post(PATH, json=BASH)
     assert _decision(first.json()) == "deny"
 
+    second_client = _client()
     t0 = time.monotonic()
-    second = _client().post(PATH, json=BASH)
-    assert time.monotonic() - t0 < 0.1
+    second = second_client.post(PATH, json=BASH)
+    assert time.monotonic() - t0 < INSTANT_DENY_S
     assert _decision(second.json()) == "deny"
 
+    status_client = _client(token=None)
     t0 = time.monotonic()
-    status_down = _client(token=None).get("/api/status")
-    assert time.monotonic() - t0 < 0.1
+    status_down = status_client.get("/api/status")
+    assert time.monotonic() - t0 < INSTANT_DENY_S
     assert status_down.json()["db"] == "down"
 
     blocked["on"] = False
