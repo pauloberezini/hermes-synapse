@@ -1,3 +1,7 @@
+# Kept for backend/Dockerfile.dev only (pip install -c). The production
+# image (backend/Dockerfile) installs from uv.lock via `uv sync --frozen`.
+# The same OTel pins live in pyproject.toml [tool.uv] constraint-dependencies.
+#
 # OpenTelemetry 1.45.3 / contrib 0.66b3
 # FastAPI native telemetry calls get_logger() with the 1.45.x positional
 # signature; 1.46.0 made those kwargs keyword-only (TypeError on /api/status).

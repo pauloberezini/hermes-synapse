@@ -45,4 +45,4 @@ Optional nightly (needs a real LLM key): `HS_LLM=1 npm run test:llm`. The workfl
 
 ## CI
 
-The `e2e-smoke` job in `.github/workflows/test.yml` starts compose with a throw-away `.env` (random `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, `JWT_SECRET`, `HERMES_GATEWAY_TOKEN`; dummy LLM settings; no real secrets), runs `test:smoke`, uploads Playwright traces and screenshots on failure, and always tears the stack down.
+The `e2e-smoke` job in `.github/workflows/test.yml` starts compose with a throw-away `.env` (random `POSTGRES_PASSWORD`, `QDRANT_API_KEY`, `JWT_SECRET`, `HERMES_GATEWAY_TOKEN`; dummy LLM settings; no real secrets), checks that the backend image freeze matches `backend/uv.lock`, runs `test:smoke`, uploads Playwright traces and screenshots on failure, and always tears the stack down.
