@@ -338,3 +338,107 @@ def test_idle_socket_closes_at_known_expiry(monkeypatch: pytest.MonkeyPatch) -> 
         assert code == WS_CLOSE_POLICY
     finally:
         server.should_exit = True
+
+
+def _drain_until_close(ws, code: int) -> None:
+    with pytest.raises(WebSocketDisconnect) as excinfo:
+        while True:
+            ws.receive_json()
+    assert excinfo.value.code == code
+    assert not (excinfo.value.reason or "").strip()
+
+
+def test_revoke_mid_run_cancels_and_skips_later_side_effects() -> None:
+    from backend.database import save_message
+
+    token = create_session()
+    chat_id = "ws-revoke-mid-run"
+    started = threading.Event()
+    stages: list[str] = []
+
+    async def _respond(text: str, session_id: str = "dashboard") -> str:
+        stages.append("start")
+        started.set()
+        await asyncio.sleep(1.5)
+        stages.append("tool")
+        save_message(session_id, "assistant", "late-side-effect")
+        return "late-side-effect"
+
+    with patch("backend.main.agent_instance.respond", side_effect=_respond):
+        with _client() as client:
+            with _connect(client, token) as ws:
+                assert ws.receive_json()["type"] == "init"
+                ws.send_json({"type": "chat_message", "content": "run", "chat_id": chat_id})
+                assert started.wait(timeout=2), "agent run never started"
+                destroy_session(token)
+                ws.send_json({"type": "chat_message", "content": "again", "chat_id": chat_id})
+                _drain_until_close(ws, WS_CLOSE_POLICY)
+                time.sleep(0.4)
+
+    assert "start" in stages
+    assert "tool" not in stages
+    history = get_chat_history(chat_id, limit=100)
+    assert not any("late-side-effect" in (m.get("content") or "") for m in history)
+
+
+def test_disconnect_mid_run_cancels_without_orphan_tasks(
+    recwarn: pytest.WarningsRecorder, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token = create_session()
+    started = threading.Event()
+    stages: list[str] = []
+
+    async def _respond(text: str, session_id: str = "dashboard") -> str:
+        stages.append("start")
+        started.set()
+        await asyncio.sleep(1.5)
+        stages.append("tool")
+        return "late"
+
+    async def _title(*_a, **_k) -> str:
+        stages.append("title-start")
+        await asyncio.sleep(1.5)
+        stages.append("title-saved")
+        return "late-title"
+
+    port = _free_port()
+    with patch("backend.main.agent_instance.respond", side_effect=_respond), patch(
+        "backend.agent.generate_chat_title", side_effect=_title
+    ):
+        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="off")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            _wait_http(port)
+
+            async def _run() -> None:
+                import websockets
+
+                uri = f"ws://127.0.0.1:{port}/api/ws?token={quote(token, safe='')}"
+                async with websockets.connect(uri) as ws:
+                    init = json.loads(await ws.recv())
+                    assert init["type"] == "init"
+                    await ws.send(
+                        json.dumps(
+                            {"type": "chat_message", "content": "run", "chat_id": "chat_orphan"}
+                        )
+                    )
+                    assert started.wait(timeout=2), "agent run never started"
+                    await ws.close()
+                # Server stays up; a missed cancel would still finish the mocked run.
+                await asyncio.sleep(2.0)
+
+            asyncio.run(_run())
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+
+    assert "start" in stages
+    assert "tool" not in stages
+    assert "title-saved" not in stages
+    leftover = [w for w in recwarn if "destroyed but it is pending" in str(w.message)]
+    assert leftover == []
+    captured = capsys.readouterr()
+    assert "destroyed but it is pending" not in captured.err
+    assert "destroyed but it is pending" not in captured.out

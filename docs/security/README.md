@@ -25,7 +25,7 @@ When Postgres (or the configured backend) cannot complete a session or user look
 | **1008** | Session expired, revoked, or invalid | empty |
 | **1013** | Database unavailable | empty |
 
-Heartbeats (`ping` / `pong` / `heartbeat`) skip the database lookup but still honour the expiry cached at connect (`min(JWT exp, session expires_at)`). An idle socket is closed at that deadline (checked at least every 30s). Role changes take effect within the existing role cache TTL (**5s**). Close events are logged as `ws_close code=<n> reason=policy|try_again` (ids only).
+Heartbeats (`ping` / `pong` / `heartbeat`) skip the database lookup but still honour the expiry cached at connect (`min(JWT exp, session expires_at)`). An idle socket is closed at that deadline (checked at least every 30s). Role changes take effect within the existing role cache TTL (**5s**). Close events are logged as `ws_close code=<n> reason=policy|try_again` (ids only). Close **1008** or a client disconnect cancels that socket's in-flight agent run and any pending title task; the next `chat_message` re-checks the session.
 | Gateway pre-tool hook | **deny** (hook protocol; not an HTTP 503) |
 | `GET /api/status` | **200**, `status: online`, `db: down` |
 | Recovery | After the cooldown, traffic resumes without restarting the process |

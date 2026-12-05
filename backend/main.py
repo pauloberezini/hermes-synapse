@@ -2438,12 +2438,25 @@ async def websocket_endpoint(websocket: WebSocket):
 
     await manager.connect(websocket)
     closing = False
+    in_flight: list[asyncio.Task] = []
+
+    async def _cancel_in_flight() -> None:
+        while True:
+            pending = [t for t in in_flight if not t.done()]
+            in_flight.clear()
+            if not pending:
+                return
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _close_ws(code: int, reason_enum: str) -> None:
         nonlocal closing
         if closing:
             return
         closing = True
+        # ponytail: cancel this socket's run on close; next chat_message re-checks the session
+        await _cancel_in_flight()
         await _log_ws_close(code, reason_enum)
         manager.disconnect(websocket)
         try:
@@ -2588,6 +2601,10 @@ async def websocket_endpoint(websocket: WebSocket):
                                     "taxonomy automatically.]"
                                 )
 
+                    in_flight[:] = [t for t in in_flight if not t.done()]
+                    if in_flight:
+                        continue
+
                     # Broadcast display_text to chat (user sees original question only)
                     await manager.broadcast({
                         "type": "chat_message",
@@ -2596,67 +2613,80 @@ async def websocket_endpoint(websocket: WebSocket):
                         "chat_id": chat_id,
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     })
-                    # Call agent with enriched context
-                    response_text = await agent_instance.respond(agent_text, session_id=chat_id)
 
-                    
-                    # Auto-generate title if this is the first message in a custom chat session
-                    if chat_id.startswith("chat_"):
-                        from backend.database import get_session_title, save_session_title
-                        if not get_session_title(chat_id):
-                            async def generate_and_broadcast_title():
-                                try:
-                                    import asyncio
-                                    from backend.agent import generate_chat_title
-                                    title = await generate_chat_title(
-                                        user_message=user_text,
-                                        api_key=agent_instance.api_key,
-                                        api_base=agent_instance.api_base,
-                                        model=agent_instance.model
-                                    )
-                                    save_session_title(chat_id, title)
-                                    await manager.broadcast({
-                                        "type": "session_title_update",
-                                        "chat_id": chat_id,
-                                        "title": title
-                                    })
-                                except Exception as ex:
-                                    logger.error(f"Error generating session title: {ex}")
-                            import asyncio
-                            asyncio.create_task(generate_and_broadcast_title())
+                    async def _run_chat(
+                        agent_text: str = agent_text,
+                        chat_id: str = chat_id,
+                        user_text: str = user_text,
+                    ) -> None:
+                        try:
+                            response_text = await agent_instance.respond(agent_text, session_id=chat_id)
+                            if closing:
+                                return
+                            if chat_id.startswith("chat_"):
+                                from backend.database import get_session_title, save_session_title
+                                if not get_session_title(chat_id):
+                                    async def generate_and_broadcast_title():
+                                        try:
+                                            from backend.agent import generate_chat_title
+                                            title = await generate_chat_title(
+                                                user_message=user_text,
+                                                api_key=agent_instance.api_key,
+                                                api_base=agent_instance.api_base,
+                                                model=agent_instance.model
+                                            )
+                                            if closing:
+                                                return
+                                            save_session_title(chat_id, title)
+                                            await manager.broadcast({
+                                                "type": "session_title_update",
+                                                "chat_id": chat_id,
+                                                "title": title
+                                            })
+                                        except asyncio.CancelledError:
+                                            raise
+                                        except Exception as ex:
+                                            logger.error(f"Error generating session title: {ex}")
+                                    title_task = asyncio.create_task(generate_and_broadcast_title())
+                                    in_flight.append(title_task)
+                                    if closing:
+                                        title_task.cancel()
 
-                    cost_usd = agent_instance.last_costs.get(chat_id, 0.0)
-                    suppress_tts = agent_instance.check_and_clear_suppress_tts(chat_id)
-                    
-                    saved_ids = agent_instance.last_saved_ids.get(chat_id, {})
-                    user_msg_id = saved_ids.get("user")
-                    assistant_msg_id = saved_ids.get("assistant")
-                    
-                    # Broadcast agent response
-                    await manager.broadcast({
-                        "type": "chat_message",
-                        "role": "assistant",
-                        "content": response_text,
-                        "chat_id": chat_id,
-                        "cost_usd": cost_usd,
-                        "suppress_tts": suppress_tts,
-                        "id": assistant_msg_id,
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    })
-                    
-                    # Broadcast user message ID update
-                    if user_msg_id:
-                        await manager.broadcast({
-                            "type": "user_message_id_update",
-                            "chat_id": chat_id,
-                            "content": user_text,
-                            "id": user_msg_id
-                        })
-                    # Broadcast updated logs
-                    await manager.broadcast({
-                        "type": "logs_update",
-                        "logs": DECISION_LOGS[:20]
-                    })
+                            cost_usd = agent_instance.last_costs.get(chat_id, 0.0)
+                            suppress_tts = agent_instance.check_and_clear_suppress_tts(chat_id)
+
+                            saved_ids = agent_instance.last_saved_ids.get(chat_id, {})
+                            user_msg_id = saved_ids.get("user")
+                            assistant_msg_id = saved_ids.get("assistant")
+
+                            await manager.broadcast({
+                                "type": "chat_message",
+                                "role": "assistant",
+                                "content": response_text,
+                                "chat_id": chat_id,
+                                "cost_usd": cost_usd,
+                                "suppress_tts": suppress_tts,
+                                "id": assistant_msg_id,
+                                "timestamp": datetime.now(timezone.utc).isoformat()
+                            })
+
+                            if user_msg_id:
+                                await manager.broadcast({
+                                    "type": "user_message_id_update",
+                                    "chat_id": chat_id,
+                                    "content": user_text,
+                                    "id": user_msg_id
+                                })
+                            await manager.broadcast({
+                                "type": "logs_update",
+                                "logs": DECISION_LOGS[:20]
+                            })
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            logger.error("Error processing websocket frame (%s)", type(e).__name__)
+
+                    in_flight.append(asyncio.create_task(_run_chat()))
             except Exception as e:
                 logger.error("Error processing websocket frame (%s)", type(e).__name__)
     except WebSocketDisconnect:
@@ -2664,3 +2694,5 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception:
         logger.exception("WebSocket connection error")
         manager.disconnect(websocket)
+    finally:
+        await _cancel_in_flight()
