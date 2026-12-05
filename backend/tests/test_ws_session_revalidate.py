@@ -265,6 +265,30 @@ def test_db_down_mid_socket_closes_try_again(monkeypatch: pytest.MonkeyPatch) ->
     respond.assert_not_called()
 
 
+def test_request_level_db_error_closes_try_again_without_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    from backend import database as db_mod
+    from backend.database import db_is_down, reset_db_breaker_for_tests
+
+    token = create_session()
+    reset_db_breaker_for_tests()
+
+    def _busy(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    with patch("backend.main.agent_instance.respond", new_callable=AsyncMock) as respond:
+        with _client() as client:
+            with _connect(client, token) as ws:
+                assert ws.receive_json()["type"] == "init"
+                monkeypatch.setattr(db_mod.SQLiteBackend, "connect", _busy)
+                monkeypatch.setattr(db_mod, "_get_conn", _busy)
+                ws.send_json({"type": "chat_message", "content": "nope", "chat_id": "ws-db-busy"})
+                _expect_close(ws, WS_CLOSE_TRY_AGAIN)
+    respond.assert_not_called()
+    assert db_is_down() is False
+
+
 def test_policy_close_logs_enum_without_pii(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     token = _jwt_for("operator", monkeypatch, sub="ws-sess-log")
     clock = {"t": time.time()}

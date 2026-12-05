@@ -365,6 +365,7 @@ def authenticate_request(token: str):
         except DatabaseUnavailable:
             raise
         except Exception as exc:
+            _reraise_if_db_unavailable(exc)
             logger.warning("principal lookup failed (%s)", type(exc).__name__)
             return False, None
 
