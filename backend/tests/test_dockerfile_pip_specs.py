@@ -49,3 +49,14 @@ def test_e2e_ci_runs_zoneinfo_and_git_sanity_in_image():
     assert 'ZoneInfo("Asia/Jerusalem")' in workflow
     assert "git --version" in workflow
     assert "check_image_lock.py" in workflow
+
+
+def test_pip_audit_ci_audits_image_marker_pins():
+    """Marked uv.lock forks must be evaluated, not dropped by grep -v ';'."""
+    workflow = (BACKEND.parent / ".github/workflows/pip-audit.yml").read_text()
+    assert "grep -v ';'" not in workflow
+    assert "grep -v \";\"" not in workflow
+    assert "--no-dev" in workflow
+    assert "--group postgres" in workflow
+    assert "check_image_lock.py" in workflow
+    assert "pip-audit" in workflow

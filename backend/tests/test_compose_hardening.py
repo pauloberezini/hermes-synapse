@@ -67,6 +67,13 @@ def test_prod_dockerfile_does_not_chown_the_app_tree():
     assert "COPY --chown=hermes:hermes" in backend
     assert "USER hermes" in backend
     assert "useradd --uid 10001" in backend
+    lines = [ln.strip() for ln in backend.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    user_idx = next(i for i, ln in enumerate(lines) if ln.startswith("USER hermes"))
+    sync_idx = next(i for i, ln in enumerate(lines) if "uv sync --frozen" in ln)
+    assert user_idx < sync_idx
+    for ln in lines:
+        if ln.startswith("COPY ") and "--from=" not in ln:
+            assert ln.startswith("COPY --chown=hermes:hermes"), ln
 
 
 def test_env_example_does_not_ship_default_secrets():
