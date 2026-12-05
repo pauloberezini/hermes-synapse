@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Database unavailable
+- If the database cannot be reached, authenticated HTTP routes return **503** `{"detail":"database unavailable"}` with `Retry-After`. WebSocket `/api/ws` closes with code **1013**. Gateway pre-tool returns **deny** (hook protocol). `GET /api/status` stays **200** with `db: down`. After the cooldown the process serves again without a restart. A one-off lookup error does not take later requests down.
+
 ### 📦 Backend image matches uv.lock
 - Production `backend/Dockerfile` installs with `uv sync --frozen` (uv 0.13.13) plus the `postgres` group, not unpinned `pip install`. CI compares `uv pip freeze` in the image to `uv export --frozen` and fails on drift. The same job also runs `ZoneInfo("Asia/Jerusalem")` and `git --version` in the image. Bump a package with `cd backend && uv lock --upgrade-package <name>`. `constraints.txt` remains for `Dockerfile.dev` only. OpenTelemetry is pinned there for the dev image; it is not a backend runtime import and is not installed in the production image. The image includes `git` so `test_demo_flow` can run inside it. The image user is uid 10001; source is `COPY --chown` and `uv sync` runs as that user (no recursive `chown` of `/app`). Pillow 13 on Python 3.11 pulls fastembed 0.9.1 (was 0.8.0). The non-blocking `pip-audit` job evaluates lock markers the same way as the image so forked pins (pillow, filelock, soupsieve) are still audited.
 

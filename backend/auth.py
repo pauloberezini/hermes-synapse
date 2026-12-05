@@ -122,13 +122,28 @@ def _persist_session(
         logger.warning("Failed to persist auth session: %s", e)
 
 
+def _reraise_if_db_unavailable(exc: BaseException) -> None:
+    from backend.database import DatabaseUnavailable, is_connectivity_error, mark_db_down
+
+    if isinstance(exc, DatabaseUnavailable):
+        raise exc
+    if is_connectivity_error(exc):
+        mark_db_down()
+        raise DatabaseUnavailable("database unavailable") from exc
+
+
 def _fetch_session(token: str) -> Optional[Dict[str, Any]]:
+    from backend.database import DatabaseUnavailable, db_is_down, get_auth_session
+
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
     try:
-        from backend.database import get_auth_session
         return get_auth_session(_token_sha256(token))
+    except DatabaseUnavailable:
+        raise
     except Exception as e:
-        logger.debug("Failed to load auth session: %s", e)
-        return None
+        _reraise_if_db_unavailable(e)
+        raise DatabaseUnavailable("database unavailable") from e
 
 
 def _revoke_session(token: str) -> None:
@@ -136,6 +151,7 @@ def _revoke_session(token: str) -> None:
         from backend.database import revoke_auth_session
         revoke_auth_session(_token_sha256(token), int(time.time()))
     except Exception as e:
+        _reraise_if_db_unavailable(e)
         logger.debug("Failed to revoke auth session: %s", e)
 
 
@@ -145,6 +161,7 @@ def _touch_session(token: str) -> None:
         now = int(time.time())
         touch_auth_session(_token_sha256(token), now, now + SESSION_TTL_SECONDS, now)
     except Exception as e:
+        _reraise_if_db_unavailable(e)
         logger.debug("Failed to touch auth session: %s", e)
 
 
@@ -312,6 +329,10 @@ def create_session(
 
 def validate_session(token: str) -> bool:
     """Checks if a session token is valid (local session or signed OIDC JWT)."""
+    from backend.database import DatabaseUnavailable, db_is_down
+
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
     if token and token in active_sessions:
         if token not in active_sessions._mem or _fetch_session(token) is not None:
             _touch_session(token)
@@ -326,6 +347,42 @@ def validate_session(token: str) -> bool:
             return True
         logger.warning("OIDC JWT token expired.")
     return False
+
+
+def authenticate_request(token: str):
+    """Session/JWT check plus principal lookup. Raises DatabaseUnavailable if the DB is down."""
+    from backend.database import DatabaseUnavailable, bound_lookup_timeout, db_is_down
+    from backend.db_guard import auth_lookup_timeout_s
+
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    with bound_lookup_timeout(auth_lookup_timeout_s()):
+        if not validate_session(token):
+            return False, None
+        try:
+            from backend.identity import principal_from_token
+            return True, principal_from_token(token)
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            logger.warning("principal lookup failed (%s)", type(exc).__name__)
+            return False, None
+
+
+def database_unavailable_response():
+    """Neutral HTTP 503 for a down database. Never a role-based 403.
+
+    Does not trip the process-wide breaker; only connectivity/timeout paths
+    call mark_db_down so a one-off lookup error cannot 503 later requests.
+    """
+    from fastapi.responses import JSONResponse
+    from backend.database import db_cooldown_s
+
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "database unavailable"},
+        headers={"Retry-After": str(max(1, int(db_cooldown_s())))},
+    )
 
 
 def destroy_session(token: str):
@@ -423,12 +480,21 @@ def _invalidate_role_cache(user_id: str) -> None:
 
 
 def _role_for_subject(user_id: str) -> str:
+    from backend.database import DatabaseUnavailable, db_is_down, get_user
+
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
     now = time.time()
     hit = _role_cache.get(user_id)
     if hit and hit[0] > now:
         return hit[1]
-    from backend.database import get_user
-    user = get_user(user_id)
+    try:
+        user = get_user(user_id)
+    except DatabaseUnavailable:
+        raise
+    except Exception as e:
+        _reraise_if_db_unavailable(e)
+        raise DatabaseUnavailable("database unavailable") from e
     role = str((user or {}).get("role") or "viewer").lower()
     if role not in ROLE_HIERARCHY:
         role = "viewer"
@@ -441,8 +507,9 @@ def get_user_roles(token: str) -> List[str]:
 
     Live OTP sessions and JWTs re-read the DB on every miss of a <=5s cache.
     A token with a subject but no user row (and no roles claim) is viewer.
-    DB failures are fail-closed (no roles). Invalid unauthenticated tokens
-    still report viewer, matching prior check_rbac_permission behavior.
+    DB failures raise rather than returning empty roles (empty roles would
+    surface as a 403). Invalid unauthenticated tokens still report viewer,
+    matching prior check_rbac_permission behavior.
     """
     try:
         row = _fetch_session(token)
@@ -462,7 +529,8 @@ def get_user_roles(token: str) -> List[str]:
         if not sub:
             return ["viewer"]
         return [_role_for_subject(str(sub))]
-    except Exception:
+    except Exception as exc:
+        _reraise_if_db_unavailable(exc)
         logger.debug("role lookup failed", exc_info=True)
         return []
 
@@ -527,7 +595,10 @@ class DefaultAuthorizationProvider:
                 required = granted
         try:
             roles = _roles_of(user)
-        except Exception:
+        except Exception as exc:
+            from backend.database import DatabaseUnavailable
+            if isinstance(exc, DatabaseUnavailable):
+                raise
             return AuthDecision(False, required, "role lookup failed")
         level = max((ROLE_HIERARCHY.get(r, 0) for r in roles), default=0)
         need = ROLE_HIERARCHY.get(required, 100)
@@ -621,6 +692,9 @@ def authorize(user: Any, action: str, resource: Any = None) -> AuthDecision:
     try:
         result = provider.authorize(user, action, resource)
     except Exception as exc:
+        from backend.database import DatabaseUnavailable
+        if isinstance(exc, DatabaseUnavailable):
+            raise
         logger.error(
             "authorization provider raised %s during authorize action=%s",
             type(exc).__name__,
@@ -635,8 +709,16 @@ def check_rbac_permission(token: str, required_role: str = "viewer") -> bool:
     Validates if the user holding `token` has at least `required_role` level permissions.
     Role Hierarchy: admin (100) > editor (50) > operator (30) > viewer (10).
     Thin wrapper around authorize(); signature unchanged for other branches.
+    DB unavailability is raised rather than returned as a role deny.
     """
-    return authorize(token, required_role).allowed
+    from backend.database import DatabaseUnavailable, db_is_down
+
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    allowed = authorize(token, required_role).allowed
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    return allowed
 
 
 def _require_rbac_role(request: Any, role: str, detail: str) -> None:
@@ -645,7 +727,7 @@ def _require_rbac_role(request: Any, role: str, detail: str) -> None:
 
     auth_header = request.headers.get("Authorization") or ""
     token = auth_header.split(" ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
-    if not authorize(token, role).allowed:
+    if not check_rbac_permission(token, role):
         raise HTTPException(status_code=403, detail=detail)
 
 
