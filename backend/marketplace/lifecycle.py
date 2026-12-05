@@ -154,14 +154,36 @@ class LifecycleManager:
     @staticmethod
     def install_skill(skill_id: str) -> Dict[str, Any]:
         """Mark skill as installed and create installation record."""
-        _execute("UPDATE marketplace_skills SET is_installed = 1 WHERE id = ?", (skill_id,))
-        _execute("""
-            INSERT INTO marketplace_installations (id, skill_id, status)
-            VALUES (?, ?, 'active')
-            ON CONFLICT(id) DO UPDATE SET status = 'active', installed_at = CURRENT_TIMESTAMP
-        """, (skill_id, skill_id))
-        logger.info(f"Skill '{skill_id}' successfully installed.")
-        return LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": True}
+        from backend.database import _rowcount
+
+        claimed = _rowcount(
+            "UPDATE marketplace_skills SET is_installed = 1 "
+            "WHERE id = ? AND COALESCE(is_installed, 0) = 0",
+            (skill_id,),
+        ) == 1
+        try:
+            _execute("""
+                INSERT INTO marketplace_installations (id, skill_id, status)
+                VALUES (?, ?, 'active')
+                ON CONFLICT(id) DO UPDATE SET status = 'active', installed_at = CURRENT_TIMESTAMP
+            """, (skill_id, skill_id))
+        except Exception as exc:
+            from backend.database import DatabaseUnavailable, _wrap_db_failure
+            if isinstance(exc, DatabaseUnavailable):
+                raise
+            text = str(exc).lower()
+            name = type(exc).__name__.lower()
+            if "unique" not in text and "integrity" not in name:
+                wrapped = _wrap_db_failure(exc)
+                if wrapped is not None:
+                    raise wrapped from exc
+                raise
+        if claimed:
+            logger.info("Skill %s installed.", skill_id)
+        skill = LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": True}
+        out = dict(skill)
+        out["claimed"] = claimed
+        return out
 
     @staticmethod
     def uninstall_skill(skill_id: str) -> Dict[str, Any]:

@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Atomic state transitions
+- Budget checks reserve against the cap in one statement. Task checkout, mesh award, and skill install each take effect only when an expected-state update matches one row. Reverse the schema add with `DROP TABLE budget_reservations` and `DROP INDEX idx_marketplace_installations_skill_id`.
+
 ### 🛡️ Database unavailable
 - If the database cannot be reached, authenticated HTTP routes return **503** `{"detail":"database unavailable"}` with `Retry-After`. WebSocket `/api/ws` closes with code **1013**. Gateway pre-tool returns **deny** (hook protocol). `GET /api/status` stays **200** with `db: down`. After the cooldown the process serves again without a restart. A one-off lookup error does not take later requests down.
 - The process-wide breaker trips only on a confirmed outage (refused/reset, DNS, server closed the connection, connect timeout). Pool checkout timeouts, statement timeouts / QueryCanceled, lock timeouts, and serialization errors fail that request only. Connect-level failures trip immediately; other connectivity-shaped errors need a single-flight unpooled `SELECT 1` first. Probe errors are classified (QueryCanceled does not take traffic offline). `libpq` `connect_timeout` is passed as **2** (not `int(1.5)==1`); `tcp_user_timeout` is 2000ms on both psycopg2 and psycopg3. `mark_db_up` and `/api/status` pings ignore stale generations so recovery is not overwritten. A successful query always advances the breaker generation so an in-flight deadline probe cannot mark the database down after recovery. Successful `/api/status` pings while already up keep the TTL cache. Deadline probes run off the event loop.

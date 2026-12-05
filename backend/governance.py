@@ -87,40 +87,80 @@ class BudgetGuard:
         """
         Call before invoking the LLM.  Raises BudgetExceededError if any cap
         (session-level or global) would be exceeded by ``estimated_cost_usd``.
+
+        Reservation is one atomic UPDATE per cap so concurrent checks cannot
+        together exceed the cap.
         """
-        from backend import database as db
+        from backend.database import _get_backend
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         month = datetime.now(timezone.utc).strftime("%Y-%m")
+        targets: list[tuple[str, str, str, str, float, float]] = []
 
-        # ── Per-session caps ───────────────────────────────────────────────
         session_caps = BudgetGuard._get_session_caps(session_id)
         if session_caps:
             daily_cap = session_caps.get("daily_budget_usd")
             monthly_cap = session_caps.get("monthly_budget_usd")
-
             if daily_cap is not None:
-                daily_spent = BudgetGuard._session_spend(session_id, prefix=today)
-                if daily_spent + estimated_cost_usd > daily_cap:
-                    raise BudgetExceededError(session_id, daily_spent, daily_cap)
-
+                targets.append((
+                    session_id, "session_daily", today, session_id, float(daily_cap),
+                    BudgetGuard._session_spend(session_id, prefix=today),
+                ))
             if monthly_cap is not None:
-                monthly_spent = BudgetGuard._session_spend(session_id, prefix=month)
-                if monthly_spent + estimated_cost_usd > monthly_cap:
-                    raise BudgetExceededError(session_id, monthly_spent, monthly_cap)
+                targets.append((
+                    session_id, "session_monthly", month, session_id, float(monthly_cap),
+                    BudgetGuard._session_spend(session_id, prefix=month),
+                ))
 
-        # ── Global caps ────────────────────────────────────────────────────
         global_daily_cap = BudgetGuard._get_global_cap("budget_global_daily_usd")
         if global_daily_cap is not None:
-            global_daily_spent = BudgetGuard._global_spend(prefix=today)
-            if global_daily_spent + estimated_cost_usd > global_daily_cap:
-                raise BudgetExceededError("global", global_daily_spent, global_daily_cap)
-
+            targets.append((
+                "global", "global_daily", today, "", float(global_daily_cap),
+                BudgetGuard._global_spend(prefix=today),
+            ))
         global_monthly_cap = BudgetGuard._get_global_cap("budget_global_monthly_usd")
         if global_monthly_cap is not None:
-            global_monthly_spent = BudgetGuard._global_spend(prefix=month)
-            if global_monthly_spent + estimated_cost_usd > global_monthly_cap:
-                raise BudgetExceededError("global", global_monthly_spent, global_monthly_cap)
+            targets.append((
+                "global", "global_monthly", month, "", float(global_monthly_cap),
+                BudgetGuard._global_spend(prefix=month),
+            ))
+
+        if not targets:
+            return
+
+        estimate = round(float(estimated_cost_usd), 6)
+        backend = _get_backend()
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            for owner, scope, period, ledger_sid, cap, seed in targets:
+                if not BudgetGuard._reserve(
+                    cur, backend, scope, period, ledger_sid, estimate, cap, seed,
+                ):
+                    raise BudgetExceededError(owner, seed, cap)
+            conn.commit()
+
+    @staticmethod
+    def _reserve(cur, backend, scope: str, period: str, session_id: str,
+                 estimate: float, cap: float, seed: float) -> bool:
+        seed = round(float(seed), 6)
+        cap = round(float(cap), 6)
+        insert_sql = backend.translate_placeholder(
+            "INSERT INTO budget_reservations (scope, period, session_id, reserved_usd) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(scope, period, session_id) DO NOTHING"
+        )
+        cur.execute(insert_sql, (scope, period, session_id, seed))
+        # ponytail: CASE not MAX(); Postgres MAX() is aggregate-only
+        update_sql = backend.translate_placeholder(
+            "UPDATE budget_reservations "
+            "SET reserved_usd = CASE WHEN reserved_usd > ? THEN reserved_usd ELSE ? END + ? "
+            "WHERE scope = ? AND period = ? AND session_id = ? "
+            "AND CASE WHEN reserved_usd > ? THEN reserved_usd ELSE ? END + ? <= ?"
+        )
+        cur.execute(
+            update_sql,
+            (seed, seed, estimate, scope, period, session_id, seed, seed, estimate, cap),
+        )
+        return cur.rowcount == 1
 
     @staticmethod
     def get_spend_summary(session_id: str) -> dict:

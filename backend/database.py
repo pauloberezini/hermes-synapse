@@ -946,6 +946,28 @@ def install_decision_log_checkpoints(cursor) -> None:
     """)
 
 
+def install_atomic_state_schema(cursor) -> None:
+    """Idempotent ledger + unique skill install index. Reverse: DROP TABLE / DROP INDEX."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS budget_reservations (
+            scope TEXT NOT NULL,
+            period TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            reserved_usd REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (scope, period, session_id)
+        )
+    """)
+    cursor.execute(
+        "SELECT skill_id FROM marketplace_installations GROUP BY skill_id HAVING COUNT(*) > 1"
+    )
+    if cursor.fetchall():
+        return
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_marketplace_installations_skill_id
+        ON marketplace_installations (skill_id)
+    """)
+
+
 def install_approval_evidence(cursor) -> None:
     """Reject UPDATE on approval_evidence. DELETE stays so request cleanup can cascade."""
     cursor.execute("""
@@ -1558,6 +1580,7 @@ def _do_init_sqlite_schema(conn):
             status TEXT DEFAULT 'active'
         )
     """)
+    install_atomic_state_schema(cursor)
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS marketplace_telemetry (
@@ -2089,6 +2112,7 @@ def _init_postgres_schema():
                     status TEXT DEFAULT 'active'
                 )
             """)
+            install_atomic_state_schema(cursor)
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS marketplace_telemetry (
@@ -4247,6 +4271,26 @@ def db_checkout_task(task_id: int, agent_id: str, lock_duration_seconds: int = 3
     now_str = now_dt.isoformat()
     lock_until_str = datetime.fromtimestamp(now_dt.timestamp() + lock_duration_seconds, tz=timezone.utc).isoformat()
 
+    n = _rowcount(
+        """
+        UPDATE tasks
+        SET status = 'IN_PROGRESS', assigned_agent_id = ?, checkout_lock_until = ?, updated_at = ?
+        WHERE id = ?
+          AND (
+            assigned_agent_id IS NULL OR assigned_agent_id = '' OR assigned_agent_id = ?
+            OR checkout_lock_until IS NULL OR checkout_lock_until = '' OR checkout_lock_until <= ?
+          )
+        """,
+        (agent_id, lock_until_str, now_str, task_id, agent_id, now_str),
+    )
+    if n == 1:
+        return {
+            "status": "success",
+            "task_id": task_id,
+            "assigned_agent_id": agent_id,
+            "checkout_lock_until": lock_until_str
+        }
+
     rows = _execute("SELECT checkout_lock_until, assigned_agent_id FROM tasks WHERE id = ?", (task_id,))
     if not rows:
         return {"status": "error", "message": f"Task #{task_id} not found."}
@@ -4261,27 +4305,9 @@ def db_checkout_task(task_id: int, agent_id: str, lock_duration_seconds: int = 3
     else:
         existing_lock = getattr(row, "checkout_lock_until", None)
         existing_agent = getattr(row, "assigned_agent_id", None)
-    # Check if active lock by another agent exists
-    if existing_lock and existing_lock > now_str and existing_agent and existing_agent != agent_id:
-        return {
-            "status": "locked",
-            "message": f"Task #{task_id} is locked by agent '{existing_agent}' until {existing_lock}."
-        }
-
-    _rowcount(
-        """
-        UPDATE tasks
-        SET status = 'IN_PROGRESS', assigned_agent_id = ?, checkout_lock_until = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (agent_id, lock_until_str, now_str, task_id),
-    )
-
     return {
-        "status": "success",
-        "task_id": task_id,
-        "assigned_agent_id": agent_id,
-        "checkout_lock_until": lock_until_str
+        "status": "locked",
+        "message": f"Task #{task_id} is locked by agent '{existing_agent}' until {existing_lock}."
     }
 
 
