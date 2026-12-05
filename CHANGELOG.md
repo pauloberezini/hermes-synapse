@@ -9,6 +9,7 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 ### 🛡️ WebSocket session after connect
 - `/api/ws` re-checks the session on every write (`chat_message`) using the same path as HTTP. Close **1008** (empty reason) if the session is expired, revoked, or invalid; close **1013** if the database is down. Heartbeats skip the DB lookup but honour JWT exp / session `expires_at`. Idle sockets close at that deadline (poll ≤30s). Role changes take effect within the existing **5s** role cache. Close events log `ws_close code=<n> reason=policy|try_again`.
 - A **1008** close or client disconnect cancels that socket's in-flight agent run and any pending title-generation task. The next `chat_message` on a still-open socket re-checks the session before starting another run.
+- A second `chat_message` while a run is in progress is queued (FIFO, max 3 waiting). Overflow returns `{"type":"error","code":"busy"}`. Each queued message is re-checked (`authenticate_request` + `authorize`) when dequeued. Close **1008** / **1013** / disconnect clears the queue.
 
 ### 🛡️ Database unavailable
 - If the database cannot be reached, authenticated HTTP routes return **503** `{"detail":"database unavailable"}` with `Retry-After`. WebSocket `/api/ws` closes with code **1013**. Gateway pre-tool returns **deny** (hook protocol). `GET /api/status` stays **200** with `db: down`. After the cooldown the process serves again without a restart. A one-off lookup error does not take later requests down.

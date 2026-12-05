@@ -4,6 +4,7 @@ import logging
 import asyncio
 import time
 import anyio
+from collections import deque
 from typing import List, Optional, Dict, Any, Literal
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -2404,6 +2405,8 @@ WS_CLOSE_POLICY = 1008
 WS_CLOSE_TRY_AGAIN = 1013
 # Idle sockets are closed at min(JWT exp, session expires_at), polled at most this often.
 WS_SESSION_CHECK_MAX_S = 30.0
+# chat_message frames waiting behind an in-flight run (not counting the active run).
+WS_CHAT_QUEUE_MAX = 3
 
 
 @app.websocket("/api/ws")
@@ -2439,11 +2442,15 @@ async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     closing = False
     in_flight: list[asyncio.Task] = []
+    pending_chats: deque[dict] = deque()
+    pump_task: asyncio.Task | None = None
 
     async def _cancel_in_flight() -> None:
+        pending_chats.clear()
+        current = asyncio.current_task()
         while True:
-            pending = [t for t in in_flight if not t.done()]
-            in_flight.clear()
+            pending = [t for t in in_flight if not t.done() and t is not current]
+            in_flight[:] = [t for t in in_flight if t is current and not t.done()]
             if not pending:
                 return
             for t in pending:
@@ -2496,6 +2503,135 @@ async def websocket_endpoint(websocket: WebSocket):
             await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
             return
 
+        async def _session_ok(required_role: str) -> str:
+            try:
+                ok, _principal = await await_with_db_deadline(
+                    authenticate_request, token, timeout=auth_lookup_timeout_s()
+                )
+                if not ok:
+                    await _close_ws(WS_CLOSE_POLICY, "policy")
+                    return "closed"
+                try:
+                    fresh = session_known_expiry(token)
+                    if fresh is not None:
+                        deadline_box[0] = fresh
+                except DatabaseUnavailable:
+                    await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
+                    return "closed"
+                deadline = deadline_box[0]
+                if deadline is not None and time.time() >= deadline:
+                    await _close_ws(WS_CLOSE_POLICY, "policy")
+                    return "closed"
+                allowed = check_rbac_permission(token, required_role)
+            except DatabaseUnavailable:
+                await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
+                return "closed"
+            if not allowed:
+                return "forbidden"
+            return "ok"
+
+        async def _run_one(item: dict) -> None:
+            agent_text = item["agent_text"]
+            chat_id = item["chat_id"]
+            user_text = item["user_text"]
+            display_text = item["display_text"]
+            await manager.broadcast({
+                "type": "chat_message",
+                "role": "user",
+                "content": display_text,
+                "chat_id": chat_id,
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            })
+            response_text = await agent_instance.respond(agent_text, session_id=chat_id)
+            if closing:
+                return
+            if chat_id.startswith("chat_"):
+                from backend.database import get_session_title, save_session_title
+                if not get_session_title(chat_id):
+                    async def generate_and_broadcast_title():
+                        try:
+                            from backend.agent import generate_chat_title
+                            title = await generate_chat_title(
+                                user_message=user_text,
+                                api_key=agent_instance.api_key,
+                                api_base=agent_instance.api_base,
+                                model=agent_instance.model
+                            )
+                            if closing:
+                                return
+                            save_session_title(chat_id, title)
+                            await manager.broadcast({
+                                "type": "session_title_update",
+                                "chat_id": chat_id,
+                                "title": title
+                            })
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as ex:
+                            logger.error(f"Error generating session title: {ex}")
+                    title_task = asyncio.create_task(generate_and_broadcast_title())
+                    in_flight.append(title_task)
+                    if closing:
+                        title_task.cancel()
+
+            cost_usd = agent_instance.last_costs.get(chat_id, 0.0)
+            suppress_tts = agent_instance.check_and_clear_suppress_tts(chat_id)
+            saved_ids = agent_instance.last_saved_ids.get(chat_id, {})
+            user_msg_id = saved_ids.get("user")
+            assistant_msg_id = saved_ids.get("assistant")
+            await manager.broadcast({
+                "type": "chat_message",
+                "role": "assistant",
+                "content": response_text,
+                "chat_id": chat_id,
+                "cost_usd": cost_usd,
+                "suppress_tts": suppress_tts,
+                "id": assistant_msg_id,
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            })
+            if user_msg_id:
+                await manager.broadcast({
+                    "type": "user_message_id_update",
+                    "chat_id": chat_id,
+                    "content": user_text,
+                    "id": user_msg_id
+                })
+            await manager.broadcast({
+                "type": "logs_update",
+                "logs": DECISION_LOGS[:20]
+            })
+
+        async def _pump() -> None:
+            while pending_chats and not closing:
+                item = pending_chats.popleft()
+                status = await _session_ok(item["required_role"])
+                if closing or status == "closed":
+                    pending_chats.clear()
+                    return
+                if status == "forbidden":
+                    try:
+                        await websocket.send_text(json.dumps({
+                            "type": "error",
+                            "code": "forbidden",
+                            "required_role": item["required_role"],
+                            "message": f"This action requires {item['required_role']} role or higher",
+                        }))
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    await _run_one(item)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error("Error processing websocket frame (%s)", type(e).__name__)
+
+        def _ensure_pump() -> None:
+            nonlocal pump_task
+            if pump_task is None or pump_task.done():
+                pump_task = asyncio.create_task(_pump())
+                in_flight.append(pump_task)
+
         while True:
             deadline = deadline_box[0]
             now = time.time()
@@ -2523,25 +2659,10 @@ async def websocket_endpoint(websocket: WebSocket):
                 required_role = WS_CLIENT_MESSAGE_ROLES.get(msg_type)
                 if required_role is None:
                     continue
-                try:
-                    ok, _principal = await await_with_db_deadline(
-                        authenticate_request, token, timeout=auth_lookup_timeout_s()
-                    )
-                    if not ok:
-                        await _close_ws(WS_CLOSE_POLICY, "policy")
-                        return
-                    try:
-                        fresh = session_known_expiry(token)
-                        if fresh is not None:
-                            deadline_box[0] = fresh
-                    except DatabaseUnavailable:
-                        await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
-                        return
-                    allowed = check_rbac_permission(token, required_role)
-                except DatabaseUnavailable:
-                    await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
+                status = await _session_ok(required_role)
+                if status == "closed":
                     return
-                if not allowed:
+                if status == "forbidden":
                     await websocket.send_text(json.dumps({
                         "type": "error",
                         "code": "forbidden",
@@ -2550,6 +2671,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     }))
                     continue
                 if msg_type == "chat_message":
+                    if len(pending_chats) >= WS_CHAT_QUEUE_MAX:
+                        await websocket.send_text(json.dumps({"type": "error", "code": "busy"}))
+                        continue
                     user_text = msg.get("content", "")
                     chat_id = msg.get("chat_id", "dashboard")
 
@@ -2601,92 +2725,14 @@ async def websocket_endpoint(websocket: WebSocket):
                                     "taxonomy automatically.]"
                                 )
 
-                    in_flight[:] = [t for t in in_flight if not t.done()]
-                    if in_flight:
-                        continue
-
-                    # Broadcast display_text to chat (user sees original question only)
-                    await manager.broadcast({
-                        "type": "chat_message",
-                        "role": "user",
-                        "content": display_text,
+                    pending_chats.append({
+                        "user_text": user_text,
                         "chat_id": chat_id,
-                        "timestamp": datetime.now(timezone.utc).isoformat()
+                        "display_text": display_text,
+                        "agent_text": agent_text,
+                        "required_role": required_role,
                     })
-
-                    async def _run_chat(
-                        agent_text: str = agent_text,
-                        chat_id: str = chat_id,
-                        user_text: str = user_text,
-                    ) -> None:
-                        try:
-                            response_text = await agent_instance.respond(agent_text, session_id=chat_id)
-                            if closing:
-                                return
-                            if chat_id.startswith("chat_"):
-                                from backend.database import get_session_title, save_session_title
-                                if not get_session_title(chat_id):
-                                    async def generate_and_broadcast_title():
-                                        try:
-                                            from backend.agent import generate_chat_title
-                                            title = await generate_chat_title(
-                                                user_message=user_text,
-                                                api_key=agent_instance.api_key,
-                                                api_base=agent_instance.api_base,
-                                                model=agent_instance.model
-                                            )
-                                            if closing:
-                                                return
-                                            save_session_title(chat_id, title)
-                                            await manager.broadcast({
-                                                "type": "session_title_update",
-                                                "chat_id": chat_id,
-                                                "title": title
-                                            })
-                                        except asyncio.CancelledError:
-                                            raise
-                                        except Exception as ex:
-                                            logger.error(f"Error generating session title: {ex}")
-                                    title_task = asyncio.create_task(generate_and_broadcast_title())
-                                    in_flight.append(title_task)
-                                    if closing:
-                                        title_task.cancel()
-
-                            cost_usd = agent_instance.last_costs.get(chat_id, 0.0)
-                            suppress_tts = agent_instance.check_and_clear_suppress_tts(chat_id)
-
-                            saved_ids = agent_instance.last_saved_ids.get(chat_id, {})
-                            user_msg_id = saved_ids.get("user")
-                            assistant_msg_id = saved_ids.get("assistant")
-
-                            await manager.broadcast({
-                                "type": "chat_message",
-                                "role": "assistant",
-                                "content": response_text,
-                                "chat_id": chat_id,
-                                "cost_usd": cost_usd,
-                                "suppress_tts": suppress_tts,
-                                "id": assistant_msg_id,
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            })
-
-                            if user_msg_id:
-                                await manager.broadcast({
-                                    "type": "user_message_id_update",
-                                    "chat_id": chat_id,
-                                    "content": user_text,
-                                    "id": user_msg_id
-                                })
-                            await manager.broadcast({
-                                "type": "logs_update",
-                                "logs": DECISION_LOGS[:20]
-                            })
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as e:
-                            logger.error("Error processing websocket frame (%s)", type(e).__name__)
-
-                    in_flight.append(asyncio.create_task(_run_chat()))
+                    _ensure_pump()
             except Exception as e:
                 logger.error("Error processing websocket frame (%s)", type(e).__name__)
     except WebSocketDisconnect:

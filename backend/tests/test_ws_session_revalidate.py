@@ -442,3 +442,171 @@ def test_disconnect_mid_run_cancels_without_orphan_tasks(
     captured = capsys.readouterr()
     assert "destroyed but it is pending" not in captured.err
     assert "destroyed but it is pending" not in captured.out
+
+
+def _uvicorn_ws(token: str, port: int, respond, title=None):
+    patches = [patch("backend.main.agent_instance.respond", side_effect=respond)]
+    if title is not None:
+        patches.append(patch("backend.agent.generate_chat_title", side_effect=title))
+    stack = [p.__enter__() for p in patches]
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="off")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _wait_http(port)
+    return server, thread, patches, stack
+
+
+def _stop_uvicorn(server, thread, patches, stack) -> None:
+    server.should_exit = True
+    thread.join(timeout=5)
+    for p, _ in zip(patches, stack):
+        p.__exit__(None, None, None)
+
+
+def test_back_to_back_chat_messages_processed_in_order() -> None:
+    token = create_session()
+    chat_id = "ws-queue-order"
+    seen: list[str] = []
+
+    async def _respond(text: str, session_id: str = "dashboard") -> str:
+        seen.append(text)
+        await asyncio.sleep(0.25)
+        return f"echo:{text}"
+
+    port = _free_port()
+    server, thread, patches, stack = _uvicorn_ws(token, port, _respond)
+    try:
+        async def _run() -> list[str]:
+            import websockets
+
+            uri = f"ws://127.0.0.1:{port}/api/ws?token={quote(token, safe='')}"
+            assistants: list[str] = []
+            async with websockets.connect(uri) as ws:
+                init = json.loads(await ws.recv())
+                assert init["type"] == "init"
+                await ws.send(json.dumps({"type": "chat_message", "content": "first", "chat_id": chat_id}))
+                await ws.send(json.dumps({"type": "chat_message", "content": "second", "chat_id": chat_id}))
+                deadline = time.monotonic() + 3
+                while len(assistants) < 2 and time.monotonic() < deadline:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=max(0.05, deadline - time.monotonic()))
+                    msg = json.loads(raw)
+                    if msg.get("type") == "chat_message" and msg.get("role") == "assistant":
+                        assistants.append(msg.get("content"))
+            return assistants
+
+        assistants = asyncio.run(_run())
+    except TimeoutError:
+        assistants = []
+    finally:
+        _stop_uvicorn(server, thread, patches, stack)
+
+    assert seen == ["first", "second"]
+    assert assistants == ["echo:first", "echo:second"]
+
+
+def test_revoke_between_enqueue_and_dequeue_skips_queued_and_closes() -> None:
+    token = create_session()
+    chat_id = "ws-queue-revoke"
+    started = threading.Event()
+    gate = threading.Event()
+    seen: list[str] = []
+
+    async def _respond(text: str, session_id: str = "dashboard") -> str:
+        seen.append(text)
+        started.set()
+        deadline = time.monotonic() + 5
+        while not gate.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return f"ok:{text}"
+
+    port = _free_port()
+    server, thread, patches, stack = _uvicorn_ws(token, port, _respond)
+    close_code: int | None = None
+    try:
+        async def _run() -> int | None:
+            import websockets
+            from websockets.exceptions import ConnectionClosed
+
+            uri = f"ws://127.0.0.1:{port}/api/ws?token={quote(token, safe='')}"
+            async with websockets.connect(uri) as ws:
+                init = json.loads(await ws.recv())
+                assert init["type"] == "init"
+                await ws.send(json.dumps({"type": "chat_message", "content": "first", "chat_id": chat_id}))
+                assert started.wait(timeout=2), "agent run never started"
+                await ws.send(json.dumps({"type": "chat_message", "content": "queued", "chat_id": chat_id}))
+                await asyncio.sleep(0.2)
+                destroy_session(token)
+                gate.set()
+                try:
+                    deadline = time.monotonic() + 4
+                    while time.monotonic() < deadline:
+                        await asyncio.wait_for(ws.recv(), timeout=max(0.05, deadline - time.monotonic()))
+                except ConnectionClosed as exc:
+                    return int(exc.code)
+            return None
+
+        close_code = asyncio.run(_run())
+    except TimeoutError:
+        close_code = None
+    finally:
+        _stop_uvicorn(server, thread, patches, stack)
+
+    assert "first" in seen
+    assert "queued" not in seen
+    assert close_code == WS_CLOSE_POLICY
+
+
+def test_chat_queue_overflow_sends_busy_without_side_effect() -> None:
+    token = create_session()
+    chat_id = "ws-queue-busy"
+    started = threading.Event()
+    hold = threading.Event()
+    seen: list[str] = []
+    overflow = "overflow-must-not-run"
+
+    async def _respond(text: str, session_id: str = "dashboard") -> str:
+        seen.append(text)
+        started.set()
+        deadline = time.monotonic() + 5
+        while not hold.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return f"ok:{text}"
+
+    port = _free_port()
+    server, thread, patches, stack = _uvicorn_ws(token, port, _respond)
+    busy: dict | None = None
+    try:
+        async def _run() -> dict | None:
+            import websockets
+
+            uri = f"ws://127.0.0.1:{port}/api/ws?token={quote(token, safe='')}"
+            async with websockets.connect(uri) as ws:
+                init = json.loads(await ws.recv())
+                assert init["type"] == "init"
+                await ws.send(json.dumps({"type": "chat_message", "content": "run", "chat_id": chat_id}))
+                assert started.wait(timeout=2), "agent run never started"
+                for i in range(3):
+                    await ws.send(
+                        json.dumps({"type": "chat_message", "content": f"queued-{i}", "chat_id": chat_id})
+                    )
+                await ws.send(json.dumps({"type": "chat_message", "content": overflow, "chat_id": chat_id}))
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=max(0.05, deadline - time.monotonic()))
+                    msg = json.loads(raw)
+                    if msg.get("type") == "error" and msg.get("code") == "busy":
+                        return msg
+            return None
+
+        busy = asyncio.run(_run())
+    except TimeoutError:
+        busy = None
+    finally:
+        hold.set()
+        _stop_uvicorn(server, thread, patches, stack)
+
+    assert busy is not None
+    assert busy.get("type") == "error"
+    assert busy.get("code") == "busy"
+    assert overflow not in seen

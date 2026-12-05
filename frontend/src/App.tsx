@@ -826,6 +826,8 @@ export default function App() {
                 ts: Date.now(),
               });
             }
+          } else if (data.type === 'error') {
+            setIsGenerating(false);
           }
         } catch (err) {
           console.error('Error parsing WS frame:', err);
