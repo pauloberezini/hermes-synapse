@@ -111,15 +111,15 @@ docker compose -f docker-compose.dev.yml up
 - UI: [http://127.0.0.1:5173](http://127.0.0.1:5173)
 - API: [http://127.0.0.1:8000](http://127.0.0.1:8000)
 
-Without Docker:
+Without Docker (installs the same pins as the production image, plus dev + postgres groups):
 
 ```bash
 cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python3 -m uvicorn backend.main:app --reload --port 8000
+uv sync --dev --group postgres
+uv run uvicorn backend.main:app --reload --port 8000
 ```
+
+Dependencies are `backend/uv.lock`. Bump with `uv lock --upgrade-package <name>`. CI checks that the production image freeze matches the lock.
 
 ```bash
 cd frontend

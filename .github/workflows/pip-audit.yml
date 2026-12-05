@@ -28,7 +28,25 @@ jobs:
           python-version: "3.11"
 
       - name: Audit frozen lockfile
+        working-directory: ${{ github.workspace }}
         run: |
-          uv export --frozen --no-hashes --no-annotate -o /tmp/reqs.txt
-          grep -E '^[A-Za-z0-9_.-]+==' /tmp/reqs.txt | grep -v ';' > /tmp/pins.txt
+          set -euo pipefail
+          uv export --frozen --no-hashes --no-dev --group postgres --no-annotate --no-header --no-emit-project \
+            --directory backend > /tmp/reqs.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import importlib.util
+
+          spec = importlib.util.spec_from_file_location(
+              "check_image_lock", Path("scripts/check_image_lock.py")
+          )
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          pins, unparsed = mod.parse_pins(Path("/tmp/reqs.txt").read_text())
+          if unparsed:
+              raise SystemExit("unparsed lock lines: " + ", ".join(unparsed))
+          Path("/tmp/pins.txt").write_text(
+              "\n".join(f"{name}=={version}" for name, version in sorted(pins.items())) + "\n"
+          )
+          PY
           uvx pip-audit -r /tmp/pins.txt --disable-pip --no-deps --progress-spinner off
