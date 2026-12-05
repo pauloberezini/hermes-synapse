@@ -7,7 +7,7 @@ let lastWs: MockWebSocket | null = null;
 class MockWebSocket {
   url: string;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code: number; reason: string }) => void) | null = null;
   onmessage: ((event: any) => void) | null = null;
   send = vi.fn();
   close = vi.fn();
@@ -367,5 +367,48 @@ describe('App Component', () => {
     expect(verifyCodeCalls(fetchMock)).toHaveLength(2);
     expect(screen.getByText(/Invalid or expired access code/i)).toBeInTheDocument();
     unmount();
+  });
+
+  it('returns to login when the socket closes with policy code 1008', async () => {
+    localStorage.setItem('jarvis_auth_token', 'mock_token');
+    stubAuthenticatedFetch();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Communication Link')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(typeof lastWs?.onclose).toBe('function');
+    });
+
+    act(() => {
+      lastWs?.onclose?.({ code: 1008, reason: '' });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Secure Access Link/i)).toBeInTheDocument();
+    });
+    expect(localStorage.getItem('jarvis_auth_token')).toBeNull();
+  });
+
+  it('does not clear the session when the socket closes with try-again code 1013', async () => {
+    localStorage.setItem('jarvis_auth_token', 'mock_token');
+    stubAuthenticatedFetch();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Communication Link')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(typeof lastWs?.onclose).toBe('function');
+    });
+
+    act(() => {
+      lastWs?.onclose?.({ code: 1013, reason: '' });
+    });
+
+    expect(screen.queryByText(/Secure Access Link/i)).not.toBeInTheDocument();
+    expect(localStorage.getItem('jarvis_auth_token')).toBe('mock_token');
+    expect(screen.getAllByText('Communication Link').length).toBeGreaterThan(0);
   });
 });

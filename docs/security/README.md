@@ -15,6 +15,17 @@ When Postgres (or the configured backend) cannot complete a session or user look
 |---|---|
 | Authenticated HTTP (`/api/*` except public auth and `/api/status`) | **503** `{"detail":"database unavailable"}` with `Retry-After` |
 | WebSocket `/api/ws` | Close code **1013** (handshake or later lookup) |
+
+## WebSocket session after connect
+
+`/api/ws` uses the same session check as HTTP (`authenticate_request` / `validate_session` plus `authorize()` via `check_rbac_permission`) on every client message that can write or start work. The only write type today is `chat_message` (operator+).
+
+| Close code | When | Reason string |
+|---|---|---|
+| **1008** | Session expired, revoked, or invalid | empty |
+| **1013** | Database unavailable | empty |
+
+Heartbeats (`ping` / `pong` / `heartbeat`) skip the database lookup but still honour the expiry cached at connect (`min(JWT exp, session expires_at)`). An idle socket is closed at that deadline (checked at least every 30s). Role changes take effect within the existing role cache TTL (**5s**). Close events are logged as `ws_close code=<n> reason=policy|try_again` (ids only).
 | Gateway pre-tool hook | **deny** (hook protocol; not an HTTP 503) |
 | `GET /api/status` | **200**, `status: online`, `db: down` |
 | Recovery | After the cooldown, traffic resumes without restarting the process |

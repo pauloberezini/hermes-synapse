@@ -641,8 +641,13 @@ export default function App() {
         console.log('WebSocket connected.');
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         setIsConnected(false);
+        if (event && event.code === 1008) {
+          localStorage.removeItem('jarvis_auth_token');
+          window.dispatchEvent(new Event('jarvis-unauthorized'));
+          return;
+        }
         console.log('WebSocket disconnected. Reconnecting in 3s...');
         if (!isCleanedUp) {
           reconnectTimeoutId = setTimeout(connectWS, 3000);

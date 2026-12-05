@@ -2,6 +2,8 @@ import os
 import sys
 import logging
 import asyncio
+import time
+import anyio
 from typing import List, Optional, Dict, Any, Literal
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -2391,23 +2393,34 @@ async def obsidian_delete_note(request: Request, path: str):
     return {"status": "success", "message": f"Note {path} deleted successfully."}
 
 # Client-to-server WebSocket types. Unlisted types are ignored (no writes).
-# Read-only types: authenticated viewer and up. Write/run types name a minimum role.
-WS_READONLY_CLIENT_TYPES = frozenset()
+# Read-only types skip the DB session lookup but still honour a cached expiry.
+# Write/run types name a minimum role (same hierarchy as HTTP authorize()).
+WS_READONLY_CLIENT_TYPES = frozenset({"ping", "pong", "heartbeat"})
 WS_CLIENT_MESSAGE_ROLES = {
     "chat_message": "operator",  # runs the agent, writes history, may attach files
 }
+# 1008 = expired/revoked/invalid session (empty reason). 1013 = database unavailable.
+WS_CLOSE_POLICY = 1008
+WS_CLOSE_TRY_AGAIN = 1013
+# Idle sockets are closed at min(JWT exp, session expires_at), polled at most this often.
+WS_SESSION_CHECK_MAX_S = 30.0
 
 
 @app.websocket("/api/ws")
 async def websocket_endpoint(websocket: WebSocket):
     token = websocket.query_params.get("token")
-    from backend.auth import authenticate_request, check_rbac_permission
+    from backend.auth import authenticate_request, check_rbac_permission, session_known_expiry
     from backend.database import DatabaseUnavailable, db_is_down
     from backend.db_guard import auth_lookup_timeout_s, await_with_db_deadline
 
+    async def _log_ws_close(code: int, reason_enum: str) -> None:
+        logger.info("ws_close code=%s reason=%s", code, reason_enum)
+
     async def _deny_ws(*, policy: bool = False):
+        code = WS_CLOSE_POLICY if policy else WS_CLOSE_TRY_AGAIN
+        await _log_ws_close(code, "policy" if policy else "try_again")
         await websocket.accept()
-        await websocket.close(code=1008 if policy else 1013)
+        await websocket.close(code=code, reason="")
 
     if not token:
         await _deny_ws(policy=True)
@@ -2424,6 +2437,20 @@ async def websocket_endpoint(websocket: WebSocket):
         return
 
     await manager.connect(websocket)
+    closing = False
+
+    async def _close_ws(code: int, reason_enum: str) -> None:
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        await _log_ws_close(code, reason_enum)
+        manager.disconnect(websocket)
+        try:
+            await websocket.close(code=code, reason="")
+        except Exception:
+            pass
+
     try:
         from backend.database import get_chat_history
         from backend.activity_logger import ACTIVITY_LOGS
@@ -2431,14 +2458,12 @@ async def websocket_endpoint(websocket: WebSocket):
         import json
 
         if db_is_down():
-            manager.disconnect(websocket)
-            await websocket.close(code=1013)
+            await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
             return
         try:
             history = get_chat_history("dashboard")
         except DatabaseUnavailable:
-            manager.disconnect(websocket)
-            await websocket.close(code=1013)
+            await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
             return
         init_payload = {
             "type": "init",
@@ -2451,14 +2476,35 @@ async def websocket_endpoint(websocket: WebSocket):
             "activity_logs": ACTIVITY_LOGS
         }
         await websocket.send_text(json.dumps(init_payload, default=json_serial, ensure_ascii=False))
-        
+
+        try:
+            deadline_box = [session_known_expiry(token)]
+        except DatabaseUnavailable:
+            await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
+            return
+
         while True:
-            # Maintain connection alive, process incoming messages if any
-            data = await websocket.receive_text()
+            deadline = deadline_box[0]
+            now = time.time()
+            if deadline is not None and now >= deadline:
+                await _close_ws(WS_CLOSE_POLICY, "policy")
+                return
+            timeout = WS_SESSION_CHECK_MAX_S
+            if deadline is not None:
+                timeout = min(max(deadline - now, 0.05), WS_SESSION_CHECK_MAX_S)
+            try:
+                with anyio.fail_after(timeout):
+                    data = await websocket.receive_text()
+            except TimeoutError:
+                continue
             try:
                 import json
                 msg = json.loads(data)
                 msg_type = msg.get("type")
+                deadline = deadline_box[0]
+                if deadline is not None and time.time() >= deadline:
+                    await _close_ws(WS_CLOSE_POLICY, "policy")
+                    return
                 if msg_type in WS_READONLY_CLIENT_TYPES:
                     continue
                 required_role = WS_CLIENT_MESSAGE_ROLES.get(msg_type)
@@ -2469,11 +2515,18 @@ async def websocket_endpoint(websocket: WebSocket):
                         authenticate_request, token, timeout=auth_lookup_timeout_s()
                     )
                     if not ok:
-                        await websocket.close(code=1008)
+                        await _close_ws(WS_CLOSE_POLICY, "policy")
+                        return
+                    try:
+                        fresh = session_known_expiry(token)
+                        if fresh is not None:
+                            deadline_box[0] = fresh
+                    except DatabaseUnavailable:
+                        await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
                         return
                     allowed = check_rbac_permission(token, required_role)
                 except DatabaseUnavailable:
-                    await websocket.close(code=1013)
+                    await _close_ws(WS_CLOSE_TRY_AGAIN, "try_again")
                     return
                 if not allowed:
                     await websocket.send_text(json.dumps({
@@ -2605,9 +2658,9 @@ async def websocket_endpoint(websocket: WebSocket):
                         "logs": DECISION_LOGS[:20]
                     })
             except Exception as e:
-                logger.error(f"Error processing websocket frame: {e}")
+                logger.error("Error processing websocket frame (%s)", type(e).__name__)
     except WebSocketDisconnect:
         manager.disconnect(websocket)
-    except Exception as e:
+    except Exception:
         logger.exception("WebSocket connection error")
         manager.disconnect(websocket)
