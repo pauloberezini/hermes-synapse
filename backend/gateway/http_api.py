@@ -11,7 +11,7 @@ from functools import partial
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from backend.database import db_is_down, mark_db_down, ping_db
+from backend.database import db_guard_generation, db_is_down, mark_db_down, ping_db
 from backend.db_guard import ExecutorFull, gateway_db_deadline_s, get_gateway_db_executor
 from backend.gateway.hook import claude_output, cursor_output, handle_event
 from backend.gateway.token import PATH, authorize_gateway_request, install_token_redact_filter
@@ -49,6 +49,7 @@ async def pre_tool(request: Request):
     deadline = gateway_db_deadline_s()
     work = partial(handle_event, event, fmt=fmt)
     executor = get_gateway_db_executor()
+    gen = db_guard_generation()
     try:
         if _wait_mode():
             ok = await asyncio.wait_for(
@@ -64,7 +65,8 @@ async def pre_tool(request: Request):
             timeout=deadline,
         )
     except asyncio.TimeoutError:
-        mark_db_down()
+        if gen == db_guard_generation():
+            mark_db_down()
         logger.warning("pre-tool database deadline exceeded")
         return _deny(fmt, "hook: database unreachable (fail-closed)")
     except ExecutorFull:

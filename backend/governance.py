@@ -200,8 +200,10 @@ class BudgetGuard:
                         "daily_budget_usd": row[0] if row[0] is not None else None,
                         "monthly_budget_usd": row[1] if row[1] is not None else None,
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            from backend.database import DatabaseUnavailable
+            if isinstance(exc, DatabaseUnavailable):
+                raise
         return None
 
     @staticmethod
@@ -220,8 +222,10 @@ class BudgetGuard:
                 if row:
                     val = float(row[0])
                     return val if val > 0 else None
-        except Exception:
-            pass
+        except Exception as exc:
+            from backend.database import DatabaseUnavailable
+            if isinstance(exc, DatabaseUnavailable):
+                raise
         return None
 
 

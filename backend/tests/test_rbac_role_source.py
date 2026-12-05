@@ -200,13 +200,20 @@ def test_revoked_session_is_denied():
 
 
 def test_role_lookup_fail_closed_when_db_down():
+    from backend.database import DatabaseUnavailable
+
     token = create_session()
     assert check_rbac_permission(token, "admin") is True
     reset_in_memory_auth_state(token)
     with patch("backend.database.get_user", side_effect=RuntimeError("db down")):
-        assert get_user_roles(token) == []
-        assert check_rbac_permission(token, "viewer") is False
-        assert _post_upload(token).status_code == 403
+        with pytest.raises(DatabaseUnavailable):
+            get_user_roles(token)
+        with pytest.raises(DatabaseUnavailable):
+            check_rbac_permission(token, "viewer")
+        resp = _post_upload(token)
+        assert resp.status_code == 503, resp.text
+        assert resp.json().get("detail") == "database unavailable"
+        assert "role" not in resp.text.lower()
 
 
 def test_otp_owner_approve_reject_chain_has_no_raw_email(monkeypatch, tmp_path):

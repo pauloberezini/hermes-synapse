@@ -364,6 +364,7 @@ If you enable it on an empty volume, startup prints `FATAL: audit signing key mi
 | Code Engineer returns `DISABLED` | `CODE_AGENTS_ENABLED` defaults to false | set `true` in `.env` and `--force-recreate --no-deps backend` (see [Enabling code agents](#enabling-code-agents-explicit)) |
 | backend crash-loops `FATAL: audit signing key missing` | `HERMES_REQUIRE_SIGNING=true` before the key exists | set `false`, let one boot create the key, pin the fingerprint, then set `true` |
 | `.env` change has no effect | env_file is read at **container start** | `--force-recreate --no-deps backend` |
+| Authenticated API returns HTTP 503 `{"detail":"database unavailable"}` with `Retry-After` | Postgres unreachable, timed out, or in cooldown | Check `jarvis-db` health, `GET /api/status` (`db` should be `down` while the API process itself is up). WebSocket clients see close **1013**. Gateway pre-tool **deny**s. Do not restart the backend first — wait the `Retry-After` / cooldown; traffic resumes when Postgres is back. A single failed lookup does not mean the whole process is wedged |
 
 Containers run as `10001` (backend) and `10002` (sandbox). Frontend compose user is `101:101` (nginx). Postgres alpine uses uid `70`. Qdrant in this stack writes its volume as root.
 
