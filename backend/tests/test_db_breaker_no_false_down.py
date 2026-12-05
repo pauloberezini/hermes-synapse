@@ -189,6 +189,86 @@ def test_deadline_probe_after_reset_does_not_trip(monkeypatch):
     assert database.db_is_down() is False
 
 
+def _join_probe_threads(timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in list(threading.enumerate()):
+        if thread.name == "hermes-db-probe":
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
+def test_stale_deadline_probe_does_not_trip_after_success(monkeypatch):
+    """Breaker closed at probe start; success then a failed probe must not open it."""
+    database.reset_db_breaker_for_tests()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _gated():
+        started.set()
+        release.wait(2)
+        return False, OSError("could not connect to server")
+
+    monkeypatch.setattr(database, "_probe_select_1", _gated)
+    assert database.db_is_down() is False
+    database.note_deadline_timeout()
+    assert started.wait(1)
+    database.mark_db_up()
+    assert database.db_is_down() is False
+    release.set()
+    _join_probe_threads()
+    assert database.db_is_down() is False
+
+
+def test_stale_deadline_probe_does_not_retrip_after_recovery(monkeypatch):
+    """Probe starts while closed, then down/up, then the probe fails."""
+    database.reset_db_breaker_for_tests()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _gated():
+        started.set()
+        release.wait(2)
+        return False, OSError("could not connect to server")
+
+    monkeypatch.setattr(database, "_probe_select_1", _gated)
+    database.note_deadline_timeout()
+    assert started.wait(1)
+    database.mark_db_down()
+    database.mark_db_up()
+    assert database.db_is_down() is False
+    release.set()
+    _join_probe_threads()
+    assert database.db_is_down() is False
+
+
+def test_stale_connectivity_probe_does_not_trip_after_success(monkeypatch):
+    database.reset_db_breaker_for_tests()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _gated():
+        started.set()
+        release.wait(2)
+        return False, OSError("could not connect to server")
+
+    monkeypatch.setattr(database, "_probe_select_1", _gated)
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            database.note_connectivity_failure(RuntimeError("connection refused"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert started.wait(1)
+    database.mark_db_up()
+    release.set()
+    worker.join(2)
+    assert errors == []
+    assert database.db_is_down() is False
+
+
 def test_stale_status_ping_does_not_overwrite_recovery():
     from backend import db_guard
 
@@ -214,6 +294,7 @@ def test_dispose_threads_are_pruned():
 
 def test_unpooled_psycopg3_conninfo_includes_tcp_user_timeout(monkeypatch):
     captured: dict = {}
+    import sys
 
     class _FakePsycopg:
         @staticmethod
@@ -222,12 +303,8 @@ def test_unpooled_psycopg3_conninfo_includes_tcp_user_timeout(monkeypatch):
             captured["kwargs"] = kwargs
             raise RuntimeError("captured")
 
-    monkeypatch.setitem(__import__("sys").modules, "psycopg", _FakePsycopg)
-
-    def _no_psycopg2(*_a, **_k):
-        raise ImportError("forced")
-
-    monkeypatch.setattr("psycopg2.connect", _no_psycopg2)
+    monkeypatch.setitem(sys.modules, "psycopg2", None)
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg)
     with pytest.raises(RuntimeError, match="captured"):
         database._unpooled_pg_connect(
             "postgresql://hermes:hermes@127.0.0.1/hermes",

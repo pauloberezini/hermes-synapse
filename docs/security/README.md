@@ -23,6 +23,6 @@ This is fail-closed: the process does not treat a failed lookup as an anonymous 
 
 Only a confirmed outage trips the breaker: connection refused or reset, DNS failure, the server closing the connection, or a connect timeout. Pool checkout timeouts, `statement_timeout` / QueryCanceled, lock timeouts, and serialization errors fail that request only (503 is fine) and do not mark the database down for everyone.
 
-Connect-level failures (refused, DNS, connect timeout) trip immediately. Other connectivity-shaped errors first run a single-flight unpooled `SELECT 1` probe so a burst of writes cannot stampede the listener or fake a global outage. A real outage is still visible on the first authenticated request (under 2s). A successful query or ping clears the breaker and the `/api/status` cache so status and traffic agree.
+Connect-level failures (refused, DNS, connect timeout) trip immediately. Other connectivity-shaped errors first run a single-flight unpooled `SELECT 1` probe so a burst of writes cannot stampede the listener or fake a global outage. A real outage is still visible on the first authenticated request (under 2s). A successful query or ping clears the breaker and the `/api/status` cache so status and traffic agree. That success also advances the breaker generation: a deadline probe that started earlier cannot mark the database down after recovery.
 
 Related: [Signed audit log](./signed-audit-log.md).
