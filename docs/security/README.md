@@ -19,6 +19,8 @@ When Postgres (or the configured backend) cannot complete a session or user look
 | `GET /api/status` | **200**, `status: online`, `db: down` |
 | Recovery | After the cooldown, traffic resumes without restarting the process |
 
+After the database is reachable again, authenticated routes may still return **503** until `Retry-After` elapses; after the first successful response the service answers normally.
+
 This is fail-closed: the process does not treat a failed lookup as an anonymous viewer or as a role deny. A one-off lookup error (for example a busy SQLite file in tests) does not trip the process-wide cooldown.
 
 Only a confirmed outage trips the breaker: connection refused or reset, DNS failure, the server closing the connection, or a connect timeout. Pool checkout timeouts, `statement_timeout` / QueryCanceled, lock timeouts, and serialization errors fail that request only (503 is fine) and do not mark the database down for everyone.
