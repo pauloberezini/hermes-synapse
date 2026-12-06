@@ -12,7 +12,7 @@ import json
 import logging
 from typing import Dict, List, Optional, Any
 from pydantic import BaseModel, Field
-from backend.database import _execute
+from backend.database import PostgresBackend, _execute, _get_backend, _rowcount
 
 logger = logging.getLogger("hermes.mesh")
 
@@ -222,9 +222,14 @@ class AgentMeshRouter:
                 awarded_node_id TEXT
             )
         """)
-        _execute("""
+        bid_pk = (
+            "bid_id SERIAL PRIMARY KEY"
+            if isinstance(_get_backend(), PostgresBackend)
+            else "bid_id INTEGER PRIMARY KEY AUTOINCREMENT"
+        )
+        _execute(f"""
             CREATE TABLE IF NOT EXISTS mesh_bids (
-                bid_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                {bid_pk},
                 rfp_id TEXT NOT NULL,
                 node_id TEXT NOT NULL,
                 capability_score REAL NOT NULL,
@@ -286,7 +291,13 @@ class AgentMeshRouter:
                 best_node = r["node_id"]
 
         if best_node:
-            _execute("UPDATE mesh_rfps SET status = 'AWARDED', awarded_node_id = ? WHERE rfp_id = ?", (best_node, rfp_id))
+            n = _rowcount(
+                "UPDATE mesh_rfps SET status = 'AWARDED', awarded_node_id = ? "
+                "WHERE rfp_id = ? AND status = ?",
+                (best_node, rfp_id, "OPEN"),
+            )
+            if n != 1:
+                return None
             logger.info(f"[AgentMeshRouter] Awarded RFP {rfp_id} to Node {best_node} (Score: {best_score:.2f})")
             
             rfp_data = _execute("SELECT task_action, payload_json FROM mesh_rfps WHERE rfp_id = ?", (rfp_id,))

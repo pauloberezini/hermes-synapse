@@ -1490,8 +1490,11 @@ async def register_marketplace_skill_api(request: Request, payload: SkillRegistr
 async def install_marketplace_skill_api(request: Request, skill_id: str):
     """1-Click installation endpoint for a marketplace skill."""
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
-    from backend.marketplace.lifecycle import LifecycleManager
-    result = LifecycleManager.install_skill(skill_id)
+    from backend.marketplace.lifecycle import LifecycleManager, SkillInstallConflict
+    try:
+        result = LifecycleManager.install_skill(skill_id)
+    except SkillInstallConflict:
+        raise HTTPException(status_code=409, detail="already installed")
     return {"status": "success", "message": f"Skill '{skill_id}' installed.", "skill": result}
 
 
