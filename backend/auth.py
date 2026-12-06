@@ -365,8 +365,39 @@ def authenticate_request(token: str):
         except DatabaseUnavailable:
             raise
         except Exception as exc:
+            _reraise_if_db_unavailable(exc)
             logger.warning("principal lookup failed (%s)", type(exc).__name__)
             return False, None
+
+
+def session_known_expiry(token: str) -> Optional[int]:
+    """Return min(JWT exp, session expires_at) when either is known.
+
+    JWT ``exp`` is read from the token (no DB). Session ``expires_at`` is
+    the auth_sessions row when present. Used to close idle sockets without
+    a per-heartbeat lookup. Role checks still use ROLE_CACHE_TTL_S (<=5s).
+    """
+    candidates: list[int] = []
+    claims = decode_jwt_payload(token)
+    if claims and claims.get("exp") is not None:
+        try:
+            candidates.append(int(claims["exp"]))
+        except (TypeError, ValueError):
+            pass
+    from backend.database import DatabaseUnavailable
+
+    try:
+        row = _fetch_session(token)
+    except DatabaseUnavailable:
+        raise
+    except Exception:
+        row = None
+    if row and row.get("expires_at") is not None:
+        try:
+            candidates.append(int(row["expires_at"]))
+        except (TypeError, ValueError):
+            pass
+    return min(candidates) if candidates else None
 
 
 def database_unavailable_response():
