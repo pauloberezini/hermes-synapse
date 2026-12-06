@@ -45,13 +45,20 @@ def _sign_jwt(payload: dict, secret: str) -> str:
     return f"{header_b64}.{payload_b64}.{_b64url(sig)}"
 
 
-def _jwt_for(role: str, monkeypatch: pytest.MonkeyPatch, *, ttl_s: int = 3600, sub: str | None = None) -> str:
+def _jwt_for(
+    role: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    ttl_s: int = 3600,
+    sub: str | None = None,
+    now: float | None = None,
+) -> str:
     monkeypatch.setenv("JWT_SECRET", _JWT_SECRET)
     subject = sub or f"ws-sess-{role}"
     ensure_user(subject, role=role, email=f"{subject}@example.test")
-    now = int(time.time())
+    ts = int(now if now is not None else time.time())
     return _sign_jwt(
-        {"sub": subject, "roles": [role], "exp": now + ttl_s},
+        {"sub": subject, "roles": [role], "exp": ts + ttl_s},
         _JWT_SECRET,
     )
 
@@ -178,23 +185,42 @@ def test_heartbeat_skips_db_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
         hits["n"] += 1
         return original_session(*a, **k)
 
-    with _client() as client:
-        with _connect(client, token) as ws:
-            assert ws.receive_json()["type"] == "init"
-            monkeypatch.setattr(db_mod, "get_user", _user)
-            monkeypatch.setattr(db_mod, "get_auth_session", _session)
-            monkeypatch.setattr("backend.database.get_user", _user)
-            monkeypatch.setattr("backend.database.get_auth_session", _session)
-            hits["n"] = 0
-            ws.send_json({"type": "ping"})
-            ws.send_json({"type": "heartbeat"})
-            ws.send_json({"type": "pong"})
-            assert hits["n"] == 0
-            ws.send_json({"type": "ping"})
+    monkeypatch.setattr(db_mod, "get_user", _user)
+    monkeypatch.setattr(db_mod, "get_auth_session", _session)
+    monkeypatch.setattr("backend.database.get_user", _user)
+    monkeypatch.setattr("backend.database.get_auth_session", _session)
+
+    async def _respond(text: str, session_id: str = "dashboard") -> str:
+        return "ok"
+
+    with patch("backend.main.agent_instance.respond", side_effect=_respond):
+        with _client() as client:
+            with _connect(client, token) as ws:
+                assert ws.receive_json()["type"] == "init"
+                # Post-init expiry lookup runs after the init frame. A write
+                # that completes means the receive loop is up and that lookup
+                # has finished, so the heartbeat window is clean.
+                ws.send_json({"type": "chat_message", "content": "settle", "chat_id": "dashboard"})
+                settled = _drain_until(
+                    ws,
+                    lambda m: m.get("type") == "chat_message" and m.get("role") == "assistant",
+                )
+                assert any(
+                    m.get("type") == "chat_message" and m.get("role") == "assistant" for m in settled
+                )
+                hits["n"] = 0
+                ws.send_json({"type": "ping"})
+                ws.send_json({"type": "heartbeat"})
+                ws.send_json({"type": "pong"})
+                assert hits["n"] == 0
+                ws.send_json({"type": "ping"})
 
 
 def test_heartbeat_after_known_expiry_closes(monkeypatch: pytest.MonkeyPatch) -> None:
-    token = _jwt_for("operator", monkeypatch, ttl_s=1)
+    clock = {"t": time.time()}
+    monkeypatch.setattr("backend.auth.time.time", lambda: clock["t"])
+    monkeypatch.setattr("backend.main.time.time", lambda: clock["t"])
+    token = _jwt_for("operator", monkeypatch, ttl_s=3600, now=clock["t"])
     port = _free_port()
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="off")
     server = uvicorn.Server(config)
@@ -210,7 +236,7 @@ def test_heartbeat_after_known_expiry_closes(monkeypatch: pytest.MonkeyPatch) ->
             async with websockets.connect(uri) as ws:
                 init = json.loads(await ws.recv())
                 assert init["type"] == "init"
-                await asyncio.sleep(1.2)
+                clock["t"] += 3601
                 try:
                     await ws.send(json.dumps({"type": "ping"}))
                     msg = await asyncio.wait_for(ws.recv(), timeout=4)
@@ -258,7 +284,7 @@ def test_db_down_mid_socket_closes_try_again(monkeypatch: pytest.MonkeyPatch) ->
         with _client() as client:
             with _connect(client, token) as ws:
                 assert ws.receive_json()["type"] == "init"
-                monkeypatch.setattr(db_mod.SQLiteBackend, "connect", _raising)
+                monkeypatch.setattr(type(db_mod._get_backend()), "connect", _raising)
                 monkeypatch.setattr(db_mod, "_get_conn", _raising)
                 ws.send_json({"type": "chat_message", "content": "nope", "chat_id": "ws-db"})
                 _expect_close(ws, WS_CLOSE_TRY_AGAIN)
@@ -281,7 +307,7 @@ def test_request_level_db_error_closes_try_again_without_breaker(monkeypatch: py
         with _client() as client:
             with _connect(client, token) as ws:
                 assert ws.receive_json()["type"] == "init"
-                monkeypatch.setattr(db_mod.SQLiteBackend, "connect", _busy)
+                monkeypatch.setattr(type(db_mod._get_backend()), "connect", _busy)
                 monkeypatch.setattr(db_mod, "_get_conn", _busy)
                 ws.send_json({"type": "chat_message", "content": "nope", "chat_id": "ws-db-busy"})
                 _expect_close(ws, WS_CLOSE_TRY_AGAIN)
@@ -359,7 +385,11 @@ def _wait_http(port: int) -> None:
 
 
 def test_idle_socket_closes_at_known_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    token = _jwt_for("operator", monkeypatch, ttl_s=1)
+    clock = {"t": time.time()}
+    monkeypatch.setattr("backend.auth.time.time", lambda: clock["t"])
+    monkeypatch.setattr("backend.main.time.time", lambda: clock["t"])
+    monkeypatch.setattr("backend.main.WS_SESSION_CHECK_MAX_S", 0.1)
+    token = _jwt_for("operator", monkeypatch, ttl_s=3600, now=clock["t"])
     port = _free_port()
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="off")
     server = uvicorn.Server(config)
@@ -376,6 +406,7 @@ def test_idle_socket_closes_at_known_expiry(monkeypatch: pytest.MonkeyPatch) -> 
             async with websockets.connect(uri) as ws:
                 init = json.loads(await ws.recv())
                 assert init["type"] == "init"
+                clock["t"] += 3601
                 try:
                     msg = await asyncio.wait_for(ws.recv(), timeout=4)
                 except ConnectionClosed as exc:
@@ -516,10 +547,16 @@ def test_back_to_back_chat_messages_processed_in_order() -> None:
     token = create_session()
     chat_id = "ws-queue-order"
     seen: list[str] = []
+    first_started = threading.Event()
+    first_release = threading.Event()
 
     async def _respond(text: str, session_id: str = "dashboard") -> str:
         seen.append(text)
-        await asyncio.sleep(0.25)
+        if text == "first":
+            first_started.set()
+            deadline = time.monotonic() + 5
+            while not first_release.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
         return f"echo:{text}"
 
     port = _free_port()
@@ -534,19 +571,19 @@ def test_back_to_back_chat_messages_processed_in_order() -> None:
                 init = json.loads(await ws.recv())
                 assert init["type"] == "init"
                 await ws.send(json.dumps({"type": "chat_message", "content": "first", "chat_id": chat_id}))
+                assert first_started.wait(timeout=5), "first agent run never started"
                 await ws.send(json.dumps({"type": "chat_message", "content": "second", "chat_id": chat_id}))
-                deadline = time.monotonic() + 3
-                while len(assistants) < 2 and time.monotonic() < deadline:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=max(0.05, deadline - time.monotonic()))
+                first_release.set()
+                while len(assistants) < 2:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=5)
                     msg = json.loads(raw)
                     if msg.get("type") == "chat_message" and msg.get("role") == "assistant":
                         assistants.append(msg.get("content"))
             return assistants
 
         assistants = asyncio.run(_run())
-    except TimeoutError:
-        assistants = []
     finally:
+        first_release.set()
         _stop_uvicorn(server, thread, patches, stack)
 
     assert seen == ["first", "second"]
