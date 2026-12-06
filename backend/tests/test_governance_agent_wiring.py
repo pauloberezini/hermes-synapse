@@ -90,6 +90,43 @@ async def test_call_llm_checks_bound_session_before_post():
     post.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_respond_releases_budget_when_turn_fails():
+    with patch("backend.governance.BudgetGuard.check", return_value=("rid-main",)) as chk, \
+         patch("backend.governance.BudgetGuard.release") as rel:
+        with patch.object(JarvisAgent, "_respond_after_budget", side_effect=RuntimeError("turn failed")):
+            with pytest.raises(RuntimeError, match="turn failed"):
+                await _agent().respond("hello", session_id="budget_main")
+    chk.assert_called()
+    rel.assert_called_with(("rid-main",))
+
+
+@pytest.mark.asyncio
+async def test_subagent_releases_budget_when_turn_fails():
+    with patch("backend.governance.BudgetGuard.check", return_value=("rid-sub",)), \
+         patch("backend.governance.BudgetGuard.release") as rel:
+        with patch.object(
+            JarvisAgent, "_respond_as_subagent_after_budget", side_effect=RuntimeError("turn failed")
+        ):
+            with pytest.raises(RuntimeError, match="turn failed"):
+                await _agent()._respond_as_subagent(
+                    "hi",
+                    {"id": "code_agent", "name": "Code", "system_prompt": "x", "model": "m", "skills": ""},
+                    chat_id="budget_sub",
+                )
+    rel.assert_called_with(("rid-sub",))
+
+
+@pytest.mark.asyncio
+async def test_call_llm_releases_budget_when_post_fails():
+    with patch("backend.governance.BudgetGuard.check", return_value=("rid-llm",)), \
+         patch("backend.governance.BudgetGuard.release") as rel:
+        with patch("backend.subagents._call_llm_after_budget", side_effect=RuntimeError("llm down")):
+            with pytest.raises(RuntimeError, match="llm down"):
+                await call_llm([{"role": "user", "content": "hi"}], "k", "m")
+    rel.assert_called_with(("rid-llm",))
+
+
 def test_high_risk_tool_waits_for_human_then_runs_once():
     payload = {"command": "echo hi"}
     try:

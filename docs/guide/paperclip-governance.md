@@ -11,7 +11,7 @@ For the approval gate, evidence hash, and decision log, read [Security](./securi
 
 ## Token and dollar caps (`BudgetGuard`)
 
-`BudgetGuard` (`backend/governance.py`) reads spend from the database and raises `BudgetExceededError` before the next LLM call if the cap is hit.
+`BudgetGuard` (`backend/governance.py`) reads spend from the database and raises `BudgetExceededError` before the next LLM call if recorded spend plus in-flight reservations plus the call estimate would exceed the cap. Each `check` holds a reservation until `release` (try/finally at every call site). Amounts are integer micro-USD. Holds older than 15 minutes (`BUDGET_RESERVATION_TTL_SECONDS`) are ignored and deleted so a crashed process cannot keep the cap filled.
 
 Caps live in `app_settings`:
 

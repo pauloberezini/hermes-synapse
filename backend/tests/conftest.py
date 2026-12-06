@@ -111,7 +111,7 @@ def clean_test_database():
                 cur.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             except Exception:
                 pass
-        for table in ["app_settings", "tasks", "subagent_memory", "session_metadata", "rss_feed_items", "graph_nodes", "graph_edges", "messages", "market_activity", "distilled_skills", "subagents", "approval_evidence", "approval_requests", "approval_decisions", "decision_log_checkpoints", "auth_sessions", "auth_otp", "users", "mesh_nodes", "mesh_rfps", "mesh_bids", "marketplace_installations", "marketplace_skills", "budget_reservations"]:
+        for table in ["app_settings", "tasks", "subagent_memory", "session_metadata", "rss_feed_items", "graph_nodes", "graph_edges", "messages", "market_activity", "distilled_skills", "subagents", "approval_evidence", "approval_requests", "approval_decisions", "decision_log_checkpoints", "auth_sessions", "auth_otp", "users", "mesh_nodes", "mesh_rfps", "mesh_bids", "marketplace_installations", "marketplace_skills", "budget_reservations", "budget_reservation_totals"]:
             try:
                 cur.execute(f"DELETE FROM {table}")
             except Exception:

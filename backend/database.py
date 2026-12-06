@@ -946,21 +946,60 @@ def install_decision_log_checkpoints(cursor) -> None:
     """)
 
 
+def _budget_reservation_columns(cursor) -> list[str]:
+    if isinstance(_get_backend(), PostgresBackend):
+        cursor.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'budget_reservations'"
+        )
+        return [r[0] for r in (cursor.fetchall() or [])]
+    cursor.execute("PRAGMA table_info(budget_reservations)")
+    return [r[1] for r in (cursor.fetchall() or [])]
+
+
 def install_atomic_state_schema(cursor) -> None:
-    """Idempotent ledger + unique skill install index. Reverse: DROP TABLE / DROP INDEX."""
+    """Idempotent ledger + unique skill install index.
+
+    Reverse: DROP TABLE budget_reservations; DROP TABLE budget_reservation_totals;
+    DROP INDEX idx_marketplace_installations_skill_id.
+    """
+    cols = [c.lower() for c in _budget_reservation_columns(cursor)]
+    if cols and "reserved_usd" in cols and "amount_micro" not in cols:
+        cursor.execute("DROP TABLE IF EXISTS budget_reservations")
+        cursor.execute("DROP TABLE IF EXISTS budget_reservation_totals")
     cursor.execute("""
-        CREATE TABLE IF NOT EXISTS budget_reservations (
+        CREATE TABLE IF NOT EXISTS budget_reservation_totals (
             scope TEXT NOT NULL,
             period TEXT NOT NULL,
             session_id TEXT NOT NULL,
-            reserved_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+            reserved_micro BIGINT NOT NULL DEFAULT 0,
             PRIMARY KEY (scope, period, session_id)
         )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS budget_reservations (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            period TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            amount_micro BIGINT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_budget_reservations_expiry
+        ON budget_reservations (expires_at)
     """)
     cursor.execute(
         "SELECT skill_id FROM marketplace_installations GROUP BY skill_id HAVING COUNT(*) > 1"
     )
-    if cursor.fetchall():
+    dupes = cursor.fetchall() or []
+    if dupes:
+        logger.warning(
+            "marketplace_installations unique skill_id index skipped; duplicate_skill_id_groups=%s",
+            len(dupes),
+        )
         return
     cursor.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS idx_marketplace_installations_skill_id

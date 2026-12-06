@@ -592,11 +592,17 @@ class JarvisAgent:
 
         from backend.governance import BudgetExceededError, BudgetGuard, LLM_CALL_ESTIMATE_USD, budget_session
         budget_session.set(session_id)
+        token = None
         try:
-            BudgetGuard.check(session_id, LLM_CALL_ESTIMATE_USD)
+            token = BudgetGuard.check(session_id, LLM_CALL_ESTIMATE_USD)
         except BudgetExceededError as budget_err:
             return str(budget_err)
+        try:
+            return await self._respond_after_budget(user_message, session_id, override_agent_id)
+        finally:
+            BudgetGuard.release(token)
 
+    async def _respond_after_budget(self, user_message: str, session_id: str, override_agent_id: Optional[str]) -> str:
         # IMMEDIATE persistence of user message to prevent session loss on UI refresh
         from backend import database as db
         current_user_msg_id = db.save_message(session_id, "user", user_message)
@@ -1721,10 +1727,23 @@ class JarvisAgent:
         session_id = session_id or chat_id or subagent.get("id", "subagent")
         from backend.governance import BudgetExceededError, BudgetGuard, LLM_CALL_ESTIMATE_USD, budget_session
         budget_session.set(session_id)
+        token = None
         try:
-            BudgetGuard.check(session_id, LLM_CALL_ESTIMATE_USD)
+            token = BudgetGuard.check(session_id, LLM_CALL_ESTIMATE_USD)
         except BudgetExceededError as budget_err:
             return str(budget_err)
+        try:
+            return await self._respond_as_subagent_after_budget(
+                user_message, subagent, parent_skills, current_user_msg_id, chat_id,
+                parent_message_id, session_id, include_history, caller_tools,
+            )
+        finally:
+            BudgetGuard.release(token)
+
+    async def _respond_as_subagent_after_budget(
+        self, user_message, subagent, parent_skills, current_user_msg_id, chat_id,
+        parent_message_id, session_id, include_history, caller_tools,
+    ) -> str:
         subagent_name = subagent.get("name") or subagent.get("id") or "agent"
         system_prompt = subagent.get("system_prompt") or ""
         subagent_model = subagent.get("model") or getattr(self, "model", None) or os.getenv("DEFAULT_MODEL", "google/gemini-2.5-pro")

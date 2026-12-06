@@ -15,6 +15,14 @@ from backend.database import _execute
 logger = logging.getLogger(__name__)
 
 
+class SkillInstallConflict(Exception):
+    """Raised when a skill cannot be installed because an installation row already exists."""
+
+    def __init__(self, skill_id: str):
+        self.skill_id = skill_id
+        super().__init__("already installed")
+
+
 class MarketplaceSkillManifest(BaseModel):
     id: str
     name: str
@@ -197,13 +205,11 @@ class LifecycleManager:
                 if wrapped is not None:
                     raise wrapped from exc
                 raise
-            claimed = False
+            raise SkillInstallConflict(skill_id) from exc
         if claimed:
             logger.info("Skill %s installed.", skill_id)
-        skill = LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": True}
-        out = dict(skill)
-        out["claimed"] = claimed
-        return out
+        skill = LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": False}
+        return dict(skill)
 
     @staticmethod
     def uninstall_skill(skill_id: str) -> Dict[str, Any]:
