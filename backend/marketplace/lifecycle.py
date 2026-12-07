@@ -15,6 +15,14 @@ from backend.database import _execute
 logger = logging.getLogger(__name__)
 
 
+class SkillInstallConflict(Exception):
+    """Raised when a skill cannot be installed because an installation row already exists."""
+
+    def __init__(self, skill_id: str):
+        self.skill_id = skill_id
+        super().__init__("already installed")
+
+
 class MarketplaceSkillManifest(BaseModel):
     id: str
     name: str
@@ -154,14 +162,54 @@ class LifecycleManager:
     @staticmethod
     def install_skill(skill_id: str) -> Dict[str, Any]:
         """Mark skill as installed and create installation record."""
-        _execute("UPDATE marketplace_skills SET is_installed = 1 WHERE id = ?", (skill_id,))
-        _execute("""
-            INSERT INTO marketplace_installations (id, skill_id, status)
-            VALUES (?, ?, 'active')
-            ON CONFLICT(id) DO UPDATE SET status = 'active', installed_at = CURRENT_TIMESTAMP
-        """, (skill_id, skill_id))
-        logger.info(f"Skill '{skill_id}' successfully installed.")
-        return LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": True}
+        from backend.database import (
+            DatabaseUnavailable,
+            _get_backend,
+            _wrap_db_failure,
+            db_is_down,
+        )
+
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
+
+        backend = _get_backend()
+        claimed = False
+        try:
+            with backend.connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    backend.translate_placeholder(
+                        "UPDATE marketplace_skills SET is_installed = 1 "
+                        "WHERE id = ? AND COALESCE(is_installed, 0) = 0"
+                    ),
+                    (skill_id,),
+                )
+                claimed = cur.rowcount == 1
+                cur.execute(
+                    backend.translate_placeholder(
+                        "INSERT INTO marketplace_installations (id, skill_id, status) "
+                        "VALUES (?, ?, 'active') "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "status = 'active', installed_at = CURRENT_TIMESTAMP"
+                    ),
+                    (skill_id, skill_id),
+                )
+                conn.commit()
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            text = str(exc).lower()
+            name = type(exc).__name__.lower()
+            if "unique" not in text and "integrity" not in name:
+                wrapped = _wrap_db_failure(exc)
+                if wrapped is not None:
+                    raise wrapped from exc
+                raise
+            raise SkillInstallConflict(skill_id) from exc
+        if claimed:
+            logger.info("Skill %s installed.", skill_id)
+        skill = LifecycleManager.get_skill(skill_id) or {"id": skill_id, "is_installed": False}
+        return dict(skill)
 
     @staticmethod
     def uninstall_skill(skill_id: str) -> Dict[str, Any]:

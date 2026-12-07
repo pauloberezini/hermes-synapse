@@ -76,8 +76,14 @@ def _resolve_model(model: Optional[str], api_base: Optional[str]) -> Optional[st
 
 async def call_llm(messages: List[Dict[str, str]], api_key: str, model: str, session_id: Optional[str] = None) -> str:
     from backend.governance import BudgetGuard, LLM_CALL_ESTIMATE_USD, budget_session
-    BudgetGuard.check(session_id or budget_session.get(), LLM_CALL_ESTIMATE_USD)
+    token = BudgetGuard.check(session_id or budget_session.get(), LLM_CALL_ESTIMATE_USD)
+    try:
+        return await _call_llm_after_budget(messages, api_key, model)
+    finally:
+        BudgetGuard.release(token)
 
+
+async def _call_llm_after_budget(messages: List[Dict[str, str]], api_key: str, model: str) -> str:
     api_base = os.getenv("LLM_API_BASE", "https://openrouter.ai/api/v1")
     model = _resolve_model(model, api_base)
     is_openmodel = "openmodel.ai" in api_base

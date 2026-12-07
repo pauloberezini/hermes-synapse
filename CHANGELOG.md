@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Atomic state transitions
+- Budget checks hold an in-flight reservation in integer micro-USD until the call finishes or fails (`BUDGET_RESERVATION_TTL_SECONDS` = 15 minutes for stale holds). Task checkout, mesh award, and skill install each take effect only when an expected-state update matches one row. Skill claim and installation write share one transaction. Reverse the schema add with `DROP TABLE budget_reservations`, `DROP TABLE budget_reservation_totals`, and `DROP INDEX idx_marketplace_installations_skill_id`.
+
 ### 🛡️ WebSocket session after connect
 - `/api/ws` re-checks the session on every write (`chat_message`) using the same path as HTTP. Close **1008** (empty reason) if the session is expired, revoked, or invalid; close **1013** if the database is down. Heartbeats skip the DB lookup but honour JWT exp / session `expires_at`. Idle sockets close at that deadline (poll ≤30s). Role changes take effect within the existing **5s** role cache. Close events log `ws_close code=<n> reason=policy|try_again`.
 - A **1008** close or client disconnect cancels that socket's in-flight agent run and any pending title-generation task. The next `chat_message` on a still-open socket re-checks the session before starting another run.

@@ -12,8 +12,9 @@ import contextvars
 import json
 import logging
 import time
-from datetime import datetime, timezone
-from typing import Optional
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Sequence
 
 # Session whose spend caps apply to the current agent turn (orchestrator, subagent, call_llm).
 budget_session: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -31,6 +32,9 @@ CORE_READONLY_TOOLS = frozenset({
 })
 # ponytail: flat floor so a near-full cap blocks the next call; token price if this gets noisy
 LLM_CALL_ESTIMATE_USD = 0.01
+USD_MICROS = 1_000_000
+# In-flight holds older than this are ignored and deleted on the next check/release.
+BUDGET_RESERVATION_TTL_SECONDS = 900
 
 HIGH_RISK_TOOLS = frozenset({
     "execute_command",
@@ -66,6 +70,20 @@ class BudgetExceededError(Exception):
         )
 
 
+def _usd_to_micro(usd: float) -> int:
+    return int(round(float(usd) * USD_MICROS))
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _expiry_iso() -> str:
+    return (
+        datetime.now(timezone.utc) + timedelta(seconds=BUDGET_RESERVATION_TTL_SECONDS)
+    ).isoformat()
+
+
 class BudgetGuard:
     """
     Lightweight budget enforcer that reads spend totals from the DB
@@ -78,49 +96,225 @@ class BudgetGuard:
     Per-session caps are stored in the ``session_metadata`` table columns:
       - ``daily_budget_usd``   (REAL, NULL = unlimited)
       - ``monthly_budget_usd`` (REAL, NULL = unlimited)
+
+    ``check`` holds an in-flight reservation until ``release``. Amounts are
+    integer micro-USD. Holds older than ``BUDGET_RESERVATION_TTL_SECONDS``
+    (15 minutes) are ignored and deleted.
     """
 
     # ── Public API ────────────────────────────────────────────────────────────
 
     @staticmethod
-    def check(session_id: str, estimated_cost_usd: float) -> None:
+    def check(session_id: str, estimated_cost_usd: float) -> tuple[str, ...]:
         """
         Call before invoking the LLM.  Raises BudgetExceededError if any cap
         (session-level or global) would be exceeded by ``estimated_cost_usd``.
+
+        Returns reservation ids to pass to ``release`` when the call finishes,
+        fails, or is cancelled. Cap check is one conditional UPDATE per cap.
         """
-        from backend import database as db
+        from backend.database import _get_backend
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         month = datetime.now(timezone.utc).strftime("%Y-%m")
+        targets: list[tuple[str, str, str, str, float, float]] = []
 
-        # ── Per-session caps ───────────────────────────────────────────────
         session_caps = BudgetGuard._get_session_caps(session_id)
         if session_caps:
             daily_cap = session_caps.get("daily_budget_usd")
             monthly_cap = session_caps.get("monthly_budget_usd")
-
             if daily_cap is not None:
-                daily_spent = BudgetGuard._session_spend(session_id, prefix=today)
-                if daily_spent + estimated_cost_usd > daily_cap:
-                    raise BudgetExceededError(session_id, daily_spent, daily_cap)
-
+                targets.append((
+                    session_id, "session_daily", today, session_id, float(daily_cap),
+                    BudgetGuard._session_spend(session_id, prefix=today),
+                ))
             if monthly_cap is not None:
-                monthly_spent = BudgetGuard._session_spend(session_id, prefix=month)
-                if monthly_spent + estimated_cost_usd > monthly_cap:
-                    raise BudgetExceededError(session_id, monthly_spent, monthly_cap)
+                targets.append((
+                    session_id, "session_monthly", month, session_id, float(monthly_cap),
+                    BudgetGuard._session_spend(session_id, prefix=month),
+                ))
 
-        # ── Global caps ────────────────────────────────────────────────────
         global_daily_cap = BudgetGuard._get_global_cap("budget_global_daily_usd")
         if global_daily_cap is not None:
-            global_daily_spent = BudgetGuard._global_spend(prefix=today)
-            if global_daily_spent + estimated_cost_usd > global_daily_cap:
-                raise BudgetExceededError("global", global_daily_spent, global_daily_cap)
-
+            targets.append((
+                "global", "global_daily", today, "", float(global_daily_cap),
+                BudgetGuard._global_spend(prefix=today),
+            ))
         global_monthly_cap = BudgetGuard._get_global_cap("budget_global_monthly_usd")
         if global_monthly_cap is not None:
-            global_monthly_spent = BudgetGuard._global_spend(prefix=month)
-            if global_monthly_spent + estimated_cost_usd > global_monthly_cap:
-                raise BudgetExceededError("global", global_monthly_spent, global_monthly_cap)
+            targets.append((
+                "global", "global_monthly", month, "", float(global_monthly_cap),
+                BudgetGuard._global_spend(prefix=month),
+            ))
+
+        if not targets:
+            return ()
+
+        estimate_micro = _usd_to_micro(estimated_cost_usd)
+        backend = _get_backend()
+        ids: list[str] = []
+        denied: Optional[tuple[str, float, float]] = None
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            BudgetGuard._gc_expired(cur, backend)
+            for owner, scope, period, ledger_sid, cap, seed in targets:
+                rid = BudgetGuard._reserve(
+                    cur, backend, scope, period, ledger_sid, estimate_micro,
+                    _usd_to_micro(cap),
+                )
+                if rid is None:
+                    denied = (owner, seed, cap)
+                    break
+                ids.append(rid)
+            if denied is not None:
+                conn.rollback()
+            else:
+                conn.commit()
+        if denied is not None:
+            raise BudgetExceededError(*denied)
+        return tuple(ids)
+
+    @staticmethod
+    def release(token: Optional[Sequence[str]]) -> None:
+        """Drop in-flight holds. No-op if token is empty. Does not change recorded spend."""
+        if not token or isinstance(token, (bool, int, float)):
+            return
+        if isinstance(token, str):
+            token = (token,)
+        from backend.database import DatabaseUnavailable, _get_backend, _wrap_db_failure, db_is_down
+
+        if db_is_down():
+            raise DatabaseUnavailable("database unavailable")
+        backend = _get_backend()
+        now = _now_iso()
+        try:
+            with backend.connect() as conn:
+                cur = conn.cursor()
+                BudgetGuard._gc_expired(cur, backend)
+                for rid in token:
+                    if not rid:
+                        continue
+                    cur.execute(
+                        backend.translate_placeholder(
+                            "DELETE FROM budget_reservations "
+                            "WHERE id = ? AND expires_at > ? "
+                            "RETURNING scope, period, session_id, amount_micro"
+                        ),
+                        (rid, now),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        continue
+                    scope, period, session_id, amount_micro = row[0], row[1], row[2], int(row[3])
+                    cur.execute(
+                        backend.translate_placeholder(
+                            "UPDATE budget_reservation_totals "
+                            "SET reserved_micro = CASE WHEN reserved_micro > ? "
+                            "THEN reserved_micro - ? ELSE 0 END "
+                            "WHERE scope = ? AND period = ? AND session_id = ?"
+                        ),
+                        (amount_micro, amount_micro, scope, period, session_id),
+                    )
+                conn.commit()
+        except DatabaseUnavailable:
+            raise
+        except Exception as exc:
+            wrapped = _wrap_db_failure(exc)
+            if wrapped is not None:
+                raise wrapped from exc
+            raise
+
+    @staticmethod
+    def _gc_expired(cur, backend) -> None:
+        now = _now_iso()
+        cur.execute(
+            backend.translate_placeholder(
+                "DELETE FROM budget_reservations WHERE expires_at <= ? "
+                "RETURNING scope, period, session_id, amount_micro"
+            ),
+            (now,),
+        )
+        expired = cur.fetchall() or []
+        deltas: dict[tuple[str, str, str], int] = {}
+        for row in expired:
+            key = (row[0], row[1], row[2])
+            deltas[key] = deltas.get(key, 0) + int(row[3])
+        for (scope, period, session_id), amount_micro in deltas.items():
+            cur.execute(
+                backend.translate_placeholder(
+                    "UPDATE budget_reservation_totals "
+                    "SET reserved_micro = CASE WHEN reserved_micro > ? "
+                    "THEN reserved_micro - ? ELSE 0 END "
+                    "WHERE scope = ? AND period = ? AND session_id = ?"
+                ),
+                (amount_micro, amount_micro, scope, period, session_id),
+            )
+
+    @staticmethod
+    def _spend_micro_on(cur, backend, session_id: str, period: str) -> int:
+        if session_id:
+            cur.execute(
+                backend.translate_placeholder(
+                    "SELECT COALESCE(SUM(cost_usd), 0) FROM messages "
+                    "WHERE session_id = ? AND CAST(timestamp AS TEXT) LIKE ?"
+                ),
+                (session_id, f"{period}%"),
+            )
+        else:
+            cur.execute(
+                backend.translate_placeholder(
+                    "SELECT COALESCE(SUM(cost_usd), 0) FROM messages "
+                    "WHERE CAST(timestamp AS TEXT) LIKE ?"
+                ),
+                (f"{period}%",),
+            )
+        row = cur.fetchone()
+        return _usd_to_micro(float(row[0]) if row else 0.0)
+
+    @staticmethod
+    def _reserve(cur, backend, scope: str, period: str, session_id: str,
+                 estimate_micro: int, cap_micro: int) -> Optional[str]:
+        cur.execute(
+            backend.translate_placeholder(
+                "INSERT INTO budget_reservation_totals "
+                "(scope, period, session_id, reserved_micro) VALUES (?, ?, ?, 0) "
+                "ON CONFLICT(scope, period, session_id) DO NOTHING"
+            ),
+            (scope, period, session_id),
+        )
+        # Lock the totals row before reading spend so reserved + spend is one snapshot.
+        cur.execute(
+            backend.translate_placeholder(
+                "UPDATE budget_reservation_totals SET reserved_micro = reserved_micro "
+                "WHERE scope = ? AND period = ? AND session_id = ?"
+            ),
+            (scope, period, session_id),
+        )
+        spend_micro = BudgetGuard._spend_micro_on(cur, backend, session_id, period)
+        cur.execute(
+            backend.translate_placeholder(
+                "UPDATE budget_reservation_totals "
+                "SET reserved_micro = reserved_micro + ? "
+                "WHERE scope = ? AND period = ? AND session_id = ? "
+                "AND reserved_micro + ? + ? <= ?"
+            ),
+            (
+                estimate_micro, scope, period, session_id,
+                spend_micro, estimate_micro, cap_micro,
+            ),
+        )
+        if cur.rowcount != 1:
+            return None
+        rid = str(uuid.uuid4())
+        cur.execute(
+            backend.translate_placeholder(
+                "INSERT INTO budget_reservations "
+                "(id, scope, period, session_id, amount_micro, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ),
+            (rid, scope, period, session_id, estimate_micro, _now_iso(), _expiry_iso()),
+        )
+        return rid
 
     @staticmethod
     def get_spend_summary(session_id: str) -> dict:
