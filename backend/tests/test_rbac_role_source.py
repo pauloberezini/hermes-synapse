@@ -168,6 +168,7 @@ def test_demoting_owner_applies_to_otp_session(monkeypatch):
     token = create_session()
     principal = principal_from_token(token)
     assert check_rbac_permission(token, "admin") is True
+    ensure_user("keeper-session", role="admin")
     set_role(principal.subject, "viewer", actor="cli")
     reset_in_memory_auth_state(token)
     assert get_user_roles(token) == ["viewer"]

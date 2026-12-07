@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Role changes
+- Demoting, deactivating, or deleting the last active admin is refused. The check is one conditional update or delete while a sentinel row is locked, so two concurrent removals of the last two admins cannot both succeed. The API returns 409. Denied role-change attempts are rate-limited per actor and per target (429 with Retry-After). The decision log stores one aggregate row per window with a count, not one row per attempt. If `HERMES_OWNER_EMAIL` matches no user and a viewer would be created, startup and login log a warning and the decision log records the masked address once. A session subject created as viewer after upgrade is recorded once.
+
 ### 🛡️ Atomic state transitions
 - Budget checks hold an in-flight reservation in integer micro-USD until the call finishes or fails (`BUDGET_RESERVATION_TTL_SECONDS` = 15 minutes for stale holds). Task checkout, mesh award, and skill install each take effect only when an expected-state update matches one row. Skill claim and installation write share one transaction. Reverse the schema add with `DROP TABLE budget_reservations`, `DROP TABLE budget_reservation_totals`, and `DROP INDEX idx_marketplace_installations_skill_id`.
 

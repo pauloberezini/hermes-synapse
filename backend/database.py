@@ -1707,7 +1707,19 @@ def _init_auth_tables(cursor) -> None:
             id TEXT PRIMARY KEY,
             email TEXT,
             role TEXT NOT NULL DEFAULT 'viewer',
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS role_change_denials (
+            kind TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            target TEXT NOT NULL,
+            window_start INTEGER NOT NULL,
+            count INTEGER NOT NULL,
+            flushed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (kind, actor, target, window_start)
         )
     """)
 
@@ -4742,7 +4754,7 @@ def revoke_auth_session(token_sha256: str, revoked_at: int) -> None:
 
 
 def ensure_users_schema() -> None:
-    """Add users.role (default viewer) on SQLite and Postgres. Safe to re-run."""
+    """Add users.role (default viewer) and users.active on SQLite and Postgres."""
     backend = _get_backend()
     with backend.connect() as conn:
         cur = conn.cursor()
@@ -4751,13 +4763,26 @@ def ensure_users_schema() -> None:
                 id TEXT PRIMARY KEY,
                 email TEXT,
                 role TEXT NOT NULL DEFAULT 'viewer',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS role_change_denials (
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                target TEXT NOT NULL,
+                window_start INTEGER NOT NULL,
+                count INTEGER NOT NULL,
+                flushed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (kind, actor, target, window_start)
             )
         """)
         if isinstance(backend, PostgresBackend):
             _postgres_add_column_if_not_exists(cur, conn, "users", "role", "TEXT NOT NULL DEFAULT 'viewer'")
             _postgres_add_column_if_not_exists(cur, conn, "users", "email", "TEXT")
             _postgres_add_column_if_not_exists(cur, conn, "users", "created_at", "INTEGER")
+            _postgres_add_column_if_not_exists(cur, conn, "users", "active", "INTEGER NOT NULL DEFAULT 1")
         else:
             try:
                 cur.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer'")
@@ -4771,21 +4796,32 @@ def ensure_users_schema() -> None:
                 cur.execute("ALTER TABLE users ADD COLUMN created_at INTEGER")
             except Exception:
                 pass
+            try:
+                cur.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+            except Exception:
+                pass
         conn.commit()
 
 
+_USER_COLUMNS = "id, email, role, created_at, COALESCE(active, 1)"
+
+
 def _user_from_row(row: Any) -> Dict[str, Any]:
+    active = 1
+    if len(row) > 4 and row[4] is not None:
+        active = int(row[4])
     return {
         "id": row[0],
         "email": row[1],
         "role": row[2],
         "created_at": int(row[3] or 0),
+        "active": active,
     }
 
 
 def get_user(user_id: str) -> Optional[Dict[str, Any]]:
     rows = _execute(
-        "SELECT id, email, role, created_at FROM users WHERE id = ?",
+        f"SELECT {_USER_COLUMNS} FROM users WHERE id = ?",
         (user_id,),
     )
     if not rows:
@@ -4795,7 +4831,7 @@ def get_user(user_id: str) -> Optional[Dict[str, Any]]:
 
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     rows = _execute(
-        "SELECT id, email, role, created_at FROM users WHERE lower(email) = lower(?)",
+        f"SELECT {_USER_COLUMNS} FROM users WHERE lower(email) = lower(?)",
         (email,),
     )
     if not rows:
@@ -4804,7 +4840,7 @@ def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
 
 
 def list_users() -> List[Dict[str, Any]]:
-    rows = _execute("SELECT id, email, role, created_at FROM users")
+    rows = _execute(f"SELECT {_USER_COLUMNS} FROM users")
     return [_user_from_row(r) for r in rows]
 
 
@@ -4833,8 +4869,139 @@ def upsert_user(
     )
 
 
-def set_user_role(user_id: str, role: str) -> None:
-    _execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+# Another active admin must remain. The sentinel row is locked in the same
+# transaction so two removals of the last two admins cannot both commit.
+_KEEP_ADMIN_PREDICATE = """
+(
+  NOT (role = 'admin' AND COALESCE(active, 1) = 1)
+  OR (
+    SELECT COUNT(*) FROM users AS u
+    WHERE u.role = 'admin'
+      AND COALESCE(u.active, 1) = 1
+      AND u.id <> users.id
+  ) >= 1
+)
+"""
+_ADMIN_LOCK_KEY = "rbac_admin_lock"
+
+
+def _apply_user_change(sql: str, params: tuple) -> int:
+    """Run one conditional UPDATE/DELETE while holding the admin sentinel lock."""
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    try:
+        return _apply_user_change_inner(sql, params)
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
+        raise
+
+
+def _apply_user_change_inner(sql: str, params: tuple) -> int:
+    backend = _get_backend()
+    ensure_sql = (
+        "INSERT INTO app_settings (key, value) VALUES (?, '0') "
+        "ON CONFLICT(key) DO NOTHING"
+    )
+    lock_sql = (
+        "UPDATE app_settings "
+        "SET value = CASE WHEN value = '1' THEN '0' ELSE '1' END "
+        "WHERE key = ?"
+    )
+    with backend.connect() as conn:
+        sqlite = not isinstance(backend, PostgresBackend)
+        if sqlite:
+            conn.isolation_level = None
+        cur = conn.cursor()
+        try:
+            if sqlite:
+                cur.execute("BEGIN IMMEDIATE")
+            cur.execute(backend.translate_placeholder(ensure_sql), (_ADMIN_LOCK_KEY,))
+            cur.execute(backend.translate_placeholder(lock_sql), (_ADMIN_LOCK_KEY,))
+            cur.execute(backend.translate_placeholder(sql), params)
+            changed = cur.rowcount
+            conn.commit()
+            return int(changed if changed and changed > 0 else 0)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+
+def _invalidate_cached_role(user_id: str) -> None:
+    try:
+        from backend.auth import _invalidate_role_cache
+        _invalidate_role_cache(user_id)
+    except Exception:
+        pass
+
+
+def _active_admin(row: Optional[Dict[str, Any]]) -> bool:
+    if not row:
+        return False
+    return str(row.get("role") or "") == "admin" and int(row.get("active") if row.get("active") is not None else 1) == 1
+
+
+def set_user_role(user_id: str, next_role: str) -> bool:
+    """Set role. False when this would remove the last active admin."""
+    if next_role == "admin":
+        n = _rowcount("UPDATE users SET role = ? WHERE id = ?", (next_role, user_id))
+        if n and n > 0:
+            _invalidate_cached_role(user_id)
+            return True
+        current = get_user(user_id)
+        if _active_admin(current) or (current or {}).get("role") == "admin":
+            _invalidate_cached_role(user_id)
+            return True
+        return False
+    n = _apply_user_change(
+        f"UPDATE users SET role = ? WHERE id = ? AND {_KEEP_ADMIN_PREDICATE}",
+        (next_role, user_id),
+    )
+    if n > 0:
+        _invalidate_cached_role(user_id)
+        return True
+    row = get_user(user_id)
+    if not row:
+        return False
+    if row.get("role") == next_role:
+        _invalidate_cached_role(user_id)
+        return True
+    return not _active_admin(row)
+
+
+def deactivate_user(user_id: str) -> bool:
+    """Mark a user inactive. False when this would remove the last active admin."""
+    n = _apply_user_change(
+        f"UPDATE users SET active = 0 WHERE id = ? AND {_KEEP_ADMIN_PREDICATE}",
+        (user_id,),
+    )
+    if n > 0:
+        _invalidate_cached_role(user_id)
+        return True
+    row = get_user(user_id)
+    if not row:
+        return False
+    if int(row.get("active") if row.get("active") is not None else 1) == 0:
+        _invalidate_cached_role(user_id)
+        return True
+    return not _active_admin(row)
+
+
+def delete_user(user_id: str) -> bool:
+    """Delete a user. False when this would remove the last active admin."""
+    n = _apply_user_change(
+        f"DELETE FROM users WHERE id = ? AND {_KEEP_ADMIN_PREDICATE}",
+        (user_id,),
+    )
+    if n > 0:
+        _invalidate_cached_role(user_id)
+    return n > 0
 
 
 # Auto-initialize database schema on import to prevent missing tables
