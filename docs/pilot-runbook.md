@@ -316,6 +316,15 @@ Measured image retag + `--no-build`: **3 s**, dashboard 200, verify still `ok`.
 
 Postgres named volumes keep data across image rolls. If a release includes a breaking schema change, restore from `backup/hermes.dump` taken **before** the upgrade.
 
+**Stripe webhook schema.** First start after this upgrade adds `marketplace_developers.stripe_event_created` and, when no Stripe purchase `reference_id` is repeated, unique index `idx_marketplace_ledger_stripe_reference` (Checkout Session id on purchase rows only). Repeated references skip the index: one warning with the duplicate group count, and the process still starts. Rollback, after restoring a dump taken before the upgrade if you need the old rows untouched:
+
+```sql
+DROP INDEX IF EXISTS idx_marketplace_ledger_stripe_reference;
+ALTER TABLE marketplace_developers DROP COLUMN stripe_event_created;
+```
+
+`event.created` is a unix second. Two `account.updated` events in the same second cannot be ordered; the first one applied wins. An event with no `created` never clears onboarding.
+
 **Upgrade note:** On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Demotion rows are recorded on that first migration from main. Later restarts do not grant admin to a session subject that has no users row; those subjects are created as viewer. Set `HERMES_OWNER_EMAIL` before upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Tokens carrying a roles claim no longer grant that role. Actor identifiers and free text in the decision log are masked at write time (email-like values look like `o***@domain`).
 
 ## Offline verification of the hash-chained log

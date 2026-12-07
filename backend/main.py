@@ -261,6 +261,10 @@ async def auth_middleware(request: Request, call_next):
     # Hook API uses HERMES_GATEWAY_TOKEN (not session/JWT/RBAC). Handler enforces it.
     if path == "/api/gateway/pre-tool":
         return await call_next(request)
+
+    # Stripe authenticates this body with the webhook signature, not a session.
+    if path == "/api/marketplace/stripe/webhook":
+        return await call_next(request)
         
     # Apply auth only to API routes
     if not path.startswith("/api/"):
@@ -1621,8 +1625,7 @@ async def stripe_webhook_api(request: Request):
     except ImportError:
         raise HTTPException(status_code=501, detail="Stripe is not installed in this environment.")
     import os
-    from backend.database import _execute
-    
+
     stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
     endpoint_secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
     
@@ -1638,30 +1641,33 @@ async def stripe_webhook_api(request: Request):
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
-        
+    if hasattr(event, "to_dict"):
+        event = event.to_dict()
+
+    from backend.database import db_apply_stripe_account_updated, db_apply_stripe_checkout
+
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         client_ref = session.get('client_reference_id')
-        if client_ref and "::" in client_ref:
+        session_id = session.get('id') or ""
+        if client_ref and "::" in client_ref and session_id:
             user_id, skill_id = client_ref.split("::", 1)
             amount_usd = session.get('amount_total', 0) / 100.0
-            
-            _execute("""
-                INSERT INTO marketplace_ledger (user_id, skill_id, amount_usd, transaction_type, provider, reference_id)
-                VALUES (?, ?, ?, 'purchase', 'stripe', ?)
-            """, (user_id, skill_id, amount_usd, session['id']))
-            
-            _execute("""
-                UPDATE marketplace_skills SET is_installed = 1 WHERE id = ?
-            """, (skill_id,))
-            
+            # Session id, not event id: redelivery keeps it, and existing rows already store it.
+            db_apply_stripe_checkout(session_id, user_id, skill_id, amount_usd)
+
     elif event['type'] == 'account.updated':
         account = event['data']['object']
-        if account.get('charges_enabled'):
-            _execute("""
-                UPDATE marketplace_developers SET onboarding_complete = 1 WHERE stripe_account_id = ?
-            """, (account['id'],))
-            
+        account_id = account.get('id') or ""
+        charges = account.get('charges_enabled') if isinstance(account, dict) else None
+        if account_id and 'charges_enabled' in account and charges is not None:
+            created = event.get('created')
+            db_apply_stripe_account_updated(
+                account_id,
+                bool(charges),
+                int(created) if created is not None else None,
+            )
+
     return {"status": "success"}
 
 
