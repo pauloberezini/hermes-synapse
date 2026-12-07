@@ -280,6 +280,12 @@ class SQLiteBackend(DatabaseBackend):
         except DatabaseUnavailable:
             raise
         except Exception as exc:
+            # Python 3.11 sqlite3 keeps the write lock after close() unless
+            # rollback ran. A unique-constraint error would then lock later tests.
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             wrapped = _wrap_db_failure(exc, gen, backend=self)
             if wrapped is not None:
                 raise wrapped from exc
