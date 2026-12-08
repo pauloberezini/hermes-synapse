@@ -4831,16 +4831,101 @@ def db_apply_stripe_account_updated(
 
 
 def db_set_developer_stripe_account(developer_id: str, stripe_account_id: str, onboarding_complete: int = 0):
+    """Store a Connect account id. A different non-empty id already stored is left as-is."""
     existing = db_get_developer_stripe_account(developer_id)
-    if existing is not None:
-        _execute("""
-            UPDATE marketplace_developers SET stripe_account_id = ?, onboarding_complete = ? WHERE developer_id = ?
-        """, (stripe_account_id, onboarding_complete, developer_id))
-    else:
+    if existing:
+        if existing != stripe_account_id:
+            return
+        _execute(
+            "UPDATE marketplace_developers SET onboarding_complete = ? WHERE developer_id = ? AND stripe_account_id = ?",
+            (onboarding_complete, developer_id, stripe_account_id),
+        )
+        return
+    if existing is None:
         _execute("""
             INSERT INTO marketplace_developers (developer_id, stripe_account_id, onboarding_complete)
             VALUES (?, ?, ?)
         """, (developer_id, stripe_account_id, onboarding_complete))
+        return
+    _execute("""
+        UPDATE marketplace_developers
+        SET stripe_account_id = ?, onboarding_complete = ?
+        WHERE developer_id = ? AND (stripe_account_id IS NULL OR stripe_account_id = '')
+    """, (stripe_account_id, onboarding_complete, developer_id))
+
+
+def _nonempty_account_id(value: object) -> str:
+    if isinstance(value, str) and value.strip():
+        return value
+    return ""
+
+
+def db_claim_developer_stripe_account(developer_id: str, create_account) -> str:
+    """Return the stored Connect account id, calling create_account at most once.
+
+    The database lock covers the empty check, the Stripe call, and the insert.
+    create_account() must not touch the database. A stored id is never replaced.
+    ponytail: SQLite BEGIN IMMEDIATE locks the whole file; Postgres locks this developer row.
+    """
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    backend = _get_backend()
+    sqlite = not isinstance(backend, PostgresBackend)
+    insert_sql = backend.translate_placeholder(
+        "INSERT INTO marketplace_developers (developer_id, stripe_account_id, onboarding_complete) "
+        "VALUES (?, '', 0) ON CONFLICT(developer_id) DO NOTHING"
+    )
+    select_sql = backend.translate_placeholder(
+        "SELECT stripe_account_id FROM marketplace_developers WHERE developer_id = ?"
+    )
+    update_sql = backend.translate_placeholder(
+        "UPDATE marketplace_developers SET stripe_account_id = ? "
+        "WHERE developer_id = ? AND (stripe_account_id IS NULL OR stripe_account_id = '')"
+    )
+    try:
+        with backend.connect() as conn:
+            if sqlite:
+                conn.isolation_level = None
+            cur = conn.cursor()
+            try:
+                if sqlite:
+                    cur.execute("PRAGMA busy_timeout=20000")
+                    cur.execute("BEGIN IMMEDIATE")
+                else:
+                    # Stripe runs inside this transaction; the 3s default cancels the waiter.
+                    cur.execute("SET LOCAL statement_timeout = 20000")
+                    cur.execute(insert_sql, (developer_id,))
+                    cur.execute(select_sql + " FOR UPDATE", (developer_id,))
+                if sqlite:
+                    cur.execute(insert_sql, (developer_id,))
+                    cur.execute(select_sql, (developer_id,))
+                stored = _nonempty_account_id((cur.fetchone() or [None])[0])
+                if stored:
+                    conn.commit()
+                    return stored
+                new_id = create_account()
+                if not isinstance(new_id, str) or not new_id.strip():
+                    raise ValueError("stripe account id missing")
+                cur.execute(update_sql, (new_id, developer_id))
+                cur.execute(select_sql, (developer_id,))
+                stored = _nonempty_account_id((cur.fetchone() or [None])[0])
+                conn.commit()
+                if stored:
+                    return stored
+                raise RuntimeError("stripe account was not stored")
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
+        raise
 
 def db_get_skill_owner(skill_id: str) -> Optional[str]:
     rows = _execute("SELECT author FROM marketplace_skills WHERE id = ?", (skill_id,))

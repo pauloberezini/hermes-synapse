@@ -6,7 +6,14 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+- **Upgrade note:** Developer earnings and billing usage now include ledger rows of type `purchase` as well as `payment`. Totals can rise for accounts that already have purchase rows. No schema change.
+
 - **Upgrade note:** On first start after upgrading, unless `rbac_role_source_migrated` is set, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Set `rbac_role_source_migrated` and check roles before deploying.
+
+### 🛡️ Payout totals and checkout idempotency
+- Developer earnings and billing usage sum `payment` and `purchase` ledger rows. Each row is counted once. Usage and free-grant rows stay out of those totals.
+- Checkout Session creation sends an idempotency key derived from the user, the skill, the price, the destination account, the return urls, and `request_nonce`. The same nonce reuses that key. Omitting the nonce starts a new purchase.
+- Connect onboarding stores one account id per developer. A stored id is not replaced. Account creation sends an idempotency key derived from the developer id.
 
 ### 🛡️ Role changes
 - Demoting, deactivating, or deleting the last active admin is refused. The check is one conditional update or delete while a sentinel row is locked, so two concurrent removals of the last two admins cannot both succeed. The API returns 409. Denied role-change attempts are rate-limited per actor and per target (429 with Retry-After). The decision log stores one aggregate row per window with a count, not one row per attempt. If `HERMES_OWNER_EMAIL` matches no user and a viewer would be created, startup and login log a warning and the decision log records the masked address once. A session subject created as viewer after upgrade is recorded once.

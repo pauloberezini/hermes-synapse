@@ -6,16 +6,28 @@ Provides abstract billing interfaces and adapters:
 """
 
 import abc
+import hashlib
 import os
+import secrets
 import logging
 from typing import Any, Dict, Optional
 try:
     import stripe
 except ImportError:
     stripe = None
-from backend.database import _execute, db_get_skill_owner, db_get_developer_stripe_account
+from backend.database import _execute, db_claim_developer_stripe_account, db_get_developer_stripe_account
 
 logger = logging.getLogger(__name__)
+
+
+def _stripe_idempotency_key(prefix: str, *parts: str) -> str:
+    material = "\0".join(parts).encode()
+    return prefix + hashlib.sha256(material).hexdigest()
+
+
+def _request_nonce(request_nonce: str | None) -> str:
+    nonce = (request_nonce or "").strip()
+    return nonce or secrets.token_hex(16)
 
 
 class BaseBillingAdapter(abc.ABC):
@@ -32,7 +44,13 @@ class BaseBillingAdapter(abc.ABC):
         pass
 
     @abc.abstractmethod
-    async def create_checkout_session(self, user_id: str, skill_id: str, redirect_url: str) -> Dict[str, Any]:
+    async def create_checkout_session(
+        self,
+        user_id: str,
+        skill_id: str,
+        redirect_url: str,
+        request_nonce: str | None = None,
+    ) -> Dict[str, Any]:
         """Generate checkout URL or payment request for skill access."""
         pass
 
@@ -50,7 +68,13 @@ class NoOpBillingAdapter(BaseBillingAdapter):
         """, (user_id, skill_id, amount_usd))
         return {"status": "success", "provider": "noop", "charged_usd": 0.0}
 
-    async def create_checkout_session(self, user_id: str, skill_id: str, redirect_url: str) -> Dict[str, Any]:
+    async def create_checkout_session(
+        self,
+        user_id: str,
+        skill_id: str,
+        redirect_url: str,
+        request_nonce: str | None = None,
+    ) -> Dict[str, Any]:
         return {
             "status": "success",
             "provider": "noop",
@@ -85,7 +109,13 @@ class StripeBillingAdapter(BaseBillingAdapter):
         """, (user_id, skill_id, amount_usd))
         return {"status": "success", "provider": "stripe", "charged_usd": amount_usd}
 
-    async def create_checkout_session(self, user_id: str, skill_id: str, redirect_url: str) -> Dict[str, Any]:
+    async def create_checkout_session(
+        self,
+        user_id: str,
+        skill_id: str,
+        redirect_url: str,
+        request_nonce: str | None = None,
+    ) -> Dict[str, Any]:
         # Get skill details
         rows = _execute("SELECT id, display_name, price_usd, author FROM marketplace_skills WHERE id = ?", (skill_id,))
         if not rows:
@@ -97,12 +127,30 @@ class StripeBillingAdapter(BaseBillingAdapter):
             'author': rows[0][3]
         }
         if skill['price_usd'] <= 0:
-            return await NoOpBillingAdapter().create_checkout_session(user_id, skill_id, redirect_url)
+            return await NoOpBillingAdapter().create_checkout_session(
+                user_id, skill_id, redirect_url, request_nonce
+            )
 
         owner = skill['author']
         stripe_account_id = db_get_developer_stripe_account(owner)
         if not stripe_account_id:
             raise ValueError("Skill author has not configured Stripe payouts")
+
+        unit_amount = int(skill['price_usd'] * 100)
+        success_url = redirect_url + "?checkout=success&skill_id=" + skill_id
+        cancel_url = redirect_url + "?checkout=canceled"
+        nonce = _request_nonce(request_nonce)
+        # Same user, skill, price, destination, urls, and nonce reuse one Checkout Session.
+        idempotency_key = _stripe_idempotency_key(
+            "checkout_",
+            user_id,
+            skill_id,
+            nonce,
+            str(unit_amount),
+            stripe_account_id,
+            success_url,
+            cancel_url,
+        )
 
         # Create Stripe Checkout Session
         session = stripe.checkout.Session.create(
@@ -110,7 +158,7 @@ class StripeBillingAdapter(BaseBillingAdapter):
             line_items=[{
                 'price_data': {
                     'currency': 'usd',
-                    'unit_amount': int(skill['price_usd'] * 100),
+                    'unit_amount': unit_amount,
                     'product_data': {
                         'name': skill['display_name'],
                         'description': f"Lifetime access to {skill['display_name']} skill on Hermes Marketplace",
@@ -119,8 +167,8 @@ class StripeBillingAdapter(BaseBillingAdapter):
                 'quantity': 1,
             }],
             mode='payment',
-            success_url=redirect_url + "?checkout=success&skill_id=" + skill_id,
-            cancel_url=redirect_url + "?checkout=canceled",
+            success_url=success_url,
+            cancel_url=cancel_url,
             payment_intent_data={
                 'application_fee_amount': int(skill['price_usd'] * 100 * 0.1), # 10% platform fee
                 'transfer_data': {
@@ -128,12 +176,36 @@ class StripeBillingAdapter(BaseBillingAdapter):
                 },
             },
             client_reference_id=f"{user_id}::{skill_id}",
+            idempotency_key=idempotency_key,
         )
         return {
             "status": "success",
             "provider": "stripe",
             "checkout_url": session.url
         }
+
+
+def ensure_developer_connect_account(developer_id: str) -> str:
+    """Return the stored Connect account id, creating one Stripe account at most."""
+    if stripe is None:
+        raise ImportError("Stripe is not installed. Run `pip install stripe` to use StripeBillingAdapter.")
+    stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
+
+    def _create() -> str:
+        account = stripe.Account.create(
+            type="express",
+            capabilities={
+                "card_payments": {"requested": True},
+                "transfers": {"requested": True},
+            },
+            idempotency_key=_stripe_idempotency_key("connect_", developer_id),
+        )
+        account_id = getattr(account, "id", None)
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("stripe account id missing")
+        return account_id
+
+    return db_claim_developer_stripe_account(developer_id, _create)
 
 
 def get_billing_adapter() -> BaseBillingAdapter:

@@ -1548,12 +1548,22 @@ async def get_skill_telemetry_api(skill_id: str):
 
 
 @app.post("/api/marketplace/skills/{skill_id}/checkout")
-async def checkout_skill_billing_api(request: Request, skill_id: str, redirect_url: str = "http://localhost:9119"):
+async def checkout_skill_billing_api(
+    request: Request,
+    skill_id: str,
+    redirect_url: str = "http://localhost:9119",
+    request_nonce: str | None = None,
+):
     """Generates payment checkout session via configured BillingAdapter (Phase 5)."""
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.marketplace.billing_adapter import get_billing_adapter
     adapter = get_billing_adapter()
-    session = await adapter.create_checkout_session(user_id="default_user", skill_id=skill_id, redirect_url=redirect_url)
+    session = await adapter.create_checkout_session(
+        user_id="default_user",
+        skill_id=skill_id,
+        redirect_url=redirect_url,
+        request_nonce=request_nonce,
+    )
     return session
 @app.post("/api/marketplace/skills/{skill_id}/verify")
 async def verify_skill_billing_api(request: Request, skill_id: str, payload: Dict[str, Any]):
@@ -1606,24 +1616,13 @@ async def developer_onboard_api(request: Request, developer_id: str = "default_u
         return JSONResponse(status_code=501, content={"status": "error", "message": "Stripe is not installed in this environment."})
     import os
     from fastapi.responses import JSONResponse
-    from backend.database import db_get_developer_stripe_account, db_set_developer_stripe_account
-    
+    from backend.marketplace.billing_adapter import ensure_developer_connect_account
+
     stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
     if not stripe.api_key:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Stripe is not configured on this server."})
-        
-    account_id = db_get_developer_stripe_account(developer_id)
-    if not account_id:
-        account = stripe.Account.create(
-            type="express",
-            capabilities={
-                "card_payments": {"requested": True},
-                "transfers": {"requested": True},
-            }
-        )
-        account_id = account.id
-        db_set_developer_stripe_account(developer_id, account_id, 0)
-        
+
+    account_id = ensure_developer_connect_account(developer_id)
     account_link = stripe.AccountLink.create(
         account=account_id,
         refresh_url=redirect_url + "?onboard=refresh",

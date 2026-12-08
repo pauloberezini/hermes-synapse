@@ -26,9 +26,9 @@ class PayoutEngine:
         skill_ids = [s["id"] if isinstance(s, dict) else s[0] for s in skills]
         placeholders = ",".join(["?"] * len(skill_ids))
         
-        # Query ledger for these skills (transaction_type = 'payment')
+        # One row has one transaction_type, so a payment row is not also a purchase row.
         ledger_entries = _execute(
-            f"SELECT skill_id, SUM(amount_usd) as gross_revenue FROM marketplace_ledger WHERE skill_id IN ({placeholders}) AND transaction_type = 'payment' GROUP BY skill_id",
+            f"SELECT skill_id, SUM(amount_usd) as gross_revenue FROM marketplace_ledger WHERE skill_id IN ({placeholders}) AND transaction_type IN ('payment', 'purchase') GROUP BY skill_id",
             (*skill_ids,)
         )
         
@@ -37,7 +37,7 @@ class PayoutEngine:
         for entry in ledger_entries:
             skill_id = entry["skill_id"] if isinstance(entry, dict) else entry[0]
             gross = entry["gross_revenue"] if isinstance(entry, dict) else entry[1]
-            gross = gross or 0.0
+            gross = float(gross or 0.0)
             net = gross * (1.0 - self.platform_fee_percent)
             total_earnings += net
             breakdown.append({
@@ -57,9 +57,8 @@ class PayoutEngine:
         """
         Calculate total amount spent by a user.
         """
-        # Query ledger for these skills (transaction_type = 'payment')
         ledger_entries = _execute(
-            "SELECT skill_id, SUM(amount_usd) as total_spent FROM marketplace_ledger WHERE user_id = ? AND transaction_type = 'payment' GROUP BY skill_id",
+            "SELECT skill_id, SUM(amount_usd) as total_spent FROM marketplace_ledger WHERE user_id = ? AND transaction_type IN ('payment', 'purchase') GROUP BY skill_id",
             (user_id,)
         )
         
@@ -68,7 +67,7 @@ class PayoutEngine:
         for entry in ledger_entries:
             skill_id = entry["skill_id"] if isinstance(entry, dict) else entry[0]
             spent = entry["total_spent"] if isinstance(entry, dict) else entry[1]
-            spent = spent or 0.0
+            spent = float(spent or 0.0)
             total_spent += spent
             breakdown.append({
                 "skill_id": skill_id,
