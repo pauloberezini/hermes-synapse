@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Stripe webhook idempotency
+- `checkout.session.completed` writes one ledger purchase per Checkout Session id and installs the skill in that same transaction. A replay or a concurrent delivery is a no-op and still returns success. `account.updated` applies onboarding only when `event.created` is newer than the stored second; the same second cannot be ordered, and a missing `created` only moves onboarding from 0 to 1. A newer `account.updated` with `charges_enabled` false sets onboarding incomplete again, matching the account state Stripe sent. Startup adds `idx_marketplace_ledger_stripe_reference` when Stripe purchase references are not already duplicated, and adds `marketplace_developers.stripe_event_created`. Duplicate references skip the index with one count-only warning per process. Reverse with `DROP INDEX IF EXISTS idx_marketplace_ledger_stripe_reference` and `ALTER TABLE marketplace_developers DROP COLUMN stripe_event_created`.
+
 ### 🛡️ Atomic state transitions
 - Budget checks hold an in-flight reservation in integer micro-USD until the call finishes or fails (`BUDGET_RESERVATION_TTL_SECONDS` = 15 minutes for stale holds). Task checkout, mesh award, and skill install each take effect only when an expected-state update matches one row. Skill claim and installation write share one transaction. Reverse the schema add with `DROP TABLE budget_reservations`, `DROP TABLE budget_reservation_totals`, and `DROP INDEX idx_marketplace_installations_skill_id`.
 

@@ -64,6 +64,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("hermes.main")
+_stripe_webhook_secret_warned = False
 
 # Silence noisy third-party HTTP pollers (Telegram bot getUpdates, etc.)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -260,6 +261,10 @@ async def auth_middleware(request: Request, call_next):
 
     # Hook API uses HERMES_GATEWAY_TOKEN (not session/JWT/RBAC). Handler enforces it.
     if path == "/api/gateway/pre-tool":
+        return await call_next(request)
+
+    # Stripe authenticates this body with the webhook signature, not a session.
+    if path == "/api/marketplace/stripe/webhook":
         return await call_next(request)
         
     # Apply auth only to API routes
@@ -1621,47 +1626,84 @@ async def stripe_webhook_api(request: Request):
     except ImportError:
         raise HTTPException(status_code=501, detail="Stripe is not installed in this environment.")
     import os
-    from backend.database import _execute
-    
+
+    global _stripe_webhook_secret_warned
     stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
     endpoint_secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
-    
+
     payload = await request.body()
     sig_header = request.headers.get("stripe-signature")
-    
+
     if not endpoint_secret:
-        return {"status": "ignored", "reason": "No webhook secret configured"}
-        
+        if not _stripe_webhook_secret_warned:
+            logger.warning("stripe webhook signing secret is unset")
+            _stripe_webhook_secret_warned = True
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+
     try:
         event = stripe.Webhook.construct_event(
             payload, sig_header, endpoint_secret
         )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-        
-    if event['type'] == 'checkout.session.completed':
-        session = event['data']['object']
-        client_ref = session.get('client_reference_id')
-        if client_ref and "::" in client_ref:
-            user_id, skill_id = client_ref.split("::", 1)
-            amount_usd = session.get('amount_total', 0) / 100.0
-            
-            _execute("""
-                INSERT INTO marketplace_ledger (user_id, skill_id, amount_usd, transaction_type, provider, reference_id)
-                VALUES (?, ?, ?, 'purchase', 'stripe', ?)
-            """, (user_id, skill_id, amount_usd, session['id']))
-            
-            _execute("""
-                UPDATE marketplace_skills SET is_installed = 1 WHERE id = ?
-            """, (skill_id,))
-            
-    elif event['type'] == 'account.updated':
-        account = event['data']['object']
-        if account.get('charges_enabled'):
-            _execute("""
-                UPDATE marketplace_developers SET onboarding_complete = 1 WHERE stripe_account_id = ?
-            """, (account['id'],))
-            
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid signature")
+    if hasattr(event, "to_dict"):
+        event = event.to_dict()
+
+    event_id = ""
+    event_type = ""
+    if isinstance(event, dict):
+        raw_id = event.get("id")
+        raw_type = event.get("type")
+        event_id = raw_id if isinstance(raw_id, str) else ""
+        event_type = raw_type if isinstance(raw_type, str) else ""
+
+    def _ignore_event():
+        logger.warning(
+            "stripe webhook ignored; event_id=%s event_type=%s",
+            event_id,
+            event_type,
+        )
+        return {"status": "success"}
+
+    if not event_type:
+        return _ignore_event()
+
+    from backend.database import db_apply_stripe_account_updated, db_apply_stripe_checkout
+
+    try:
+        if event_type == "checkout.session.completed":
+            data = event.get("data")
+            session = data.get("object") if isinstance(data, dict) else None
+            if not isinstance(session, dict):
+                return _ignore_event()
+            amount = session.get("amount_total", 0)
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                return _ignore_event()
+            client_ref = session.get("client_reference_id")
+            session_id = session.get("id") or ""
+            if isinstance(client_ref, str) and "::" in client_ref and session_id:
+                user_id, skill_id = client_ref.split("::", 1)
+                # Session id, not event id: redelivery keeps it, and existing rows already store it.
+                db_apply_stripe_checkout(session_id, user_id, skill_id, float(amount) / 100.0)
+
+        elif event_type == "account.updated":
+            data = event.get("data")
+            account = data.get("object") if isinstance(data, dict) else None
+            if not isinstance(account, dict):
+                return _ignore_event()
+            account_id = account.get("id") or ""
+            charges = account.get("charges_enabled")
+            created = event.get("created")
+            parsed_created = None
+            if created is not None:
+                if isinstance(created, bool) or not isinstance(created, (int, float)):
+                    return _ignore_event()
+                parsed_created = int(created)
+            if account_id and "charges_enabled" in account and charges is not None:
+                db_apply_stripe_account_updated(account_id, bool(charges), parsed_created)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return _ignore_event()
+
     return {"status": "success"}
 
 

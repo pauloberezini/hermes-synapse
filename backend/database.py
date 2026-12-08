@@ -132,6 +132,19 @@ def is_connectivity_error(exc: BaseException) -> bool:
     return "interface" in name or "disconnection" in name
 
 
+def _is_unique_violation(exc: BaseException) -> bool:
+    """True for a row conflict. Schema mismatches that mention "unique" are not."""
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    if "no unique" in text or "does not match any" in text:
+        return False
+    if name == "uniqueviolation":
+        return True
+    if "integrity" in name and "unique" in text:
+        return True
+    return "unique constraint" in text
+
+
 def _is_connect_level_failure(exc: BaseException) -> bool:
     """Immediate trip only for structured network/driver connect failures.
 
@@ -267,6 +280,12 @@ class SQLiteBackend(DatabaseBackend):
         except DatabaseUnavailable:
             raise
         except Exception as exc:
+            # Python 3.11 sqlite3 keeps the write lock after close() unless
+            # rollback ran. A unique-constraint error would then lock later tests.
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             wrapped = _wrap_db_failure(exc, gen, backend=self)
             if wrapped is not None:
                 raise wrapped from exc
@@ -1007,6 +1026,94 @@ def install_atomic_state_schema(cursor) -> None:
     """)
 
 
+_stripe_reference_skip_logged = False
+
+
+def _warn_skipped_stripe_reference_index(groups: int) -> None:
+    global _stripe_reference_skip_logged
+    if _stripe_reference_skip_logged:
+        return
+    _stripe_reference_skip_logged = True
+    logger.warning(
+        "marketplace_ledger unique reference index skipped; duplicate_reference_groups=%s",
+        groups,
+    )
+
+
+def install_stripe_webhook_schema(cursor) -> None:
+    """Unique Stripe purchase reference plus onboarding event watermark.
+
+    reference_id for a purchase is the Checkout Session id. Stripe redelivery
+    keeps that id, and rows written before this index already store it.
+
+    account.updated stores event.created (unix seconds). Equal timestamps cannot
+    be ordered; the first applied write wins. A missing created only moves
+    onboarding from 0 to 1.
+
+    Reverse: DROP INDEX IF EXISTS idx_marketplace_ledger_stripe_reference;
+    ALTER TABLE marketplace_developers DROP COLUMN stripe_event_created.
+    """
+    cols = _marketplace_developer_columns(cursor)
+    if "stripe_event_created" not in cols:
+        try:
+            cursor.execute(
+                "ALTER TABLE marketplace_developers ADD COLUMN stripe_event_created BIGINT"
+            )
+        except Exception as exc:
+            text = str(exc).lower()
+            if "duplicate column" not in text and "already exists" not in text:
+                raise
+    cursor.execute(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT reference_id
+            FROM marketplace_ledger
+            WHERE provider = 'stripe'
+              AND transaction_type = 'purchase'
+              AND reference_id IS NOT NULL
+              AND reference_id <> ''
+            GROUP BY reference_id
+            HAVING COUNT(*) > 1
+        ) AS duplicate_reference_groups
+        """
+    )
+    row = cursor.fetchone()
+    groups = int(row[0] if row else 0)
+    if groups:
+        _warn_skipped_stripe_reference_index(groups)
+        return
+    cursor.execute("SAVEPOINT stripe_ledger_ref_idx")
+    try:
+        cursor.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_marketplace_ledger_stripe_reference
+            ON marketplace_ledger (reference_id)
+            WHERE provider = 'stripe'
+              AND transaction_type = 'purchase'
+              AND reference_id IS NOT NULL
+              AND reference_id <> ''
+            """
+        )
+        cursor.execute("RELEASE SAVEPOINT stripe_ledger_ref_idx")
+    except Exception as exc:
+        cursor.execute("ROLLBACK TO SAVEPOINT stripe_ledger_ref_idx")
+        cursor.execute("RELEASE SAVEPOINT stripe_ledger_ref_idx")
+        if not _is_unique_violation(exc):
+            raise
+        _warn_skipped_stripe_reference_index(groups)
+
+
+def _marketplace_developer_columns(cursor) -> set[str]:
+    if isinstance(_get_backend(), PostgresBackend):
+        cursor.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'marketplace_developers'"
+        )
+        return {str(r[0]).lower() for r in (cursor.fetchall() or [])}
+    cursor.execute("PRAGMA table_info(marketplace_developers)")
+    return {str(r[1]).lower() for r in (cursor.fetchall() or [])}
+
+
 def install_approval_evidence(cursor) -> None:
     """Reject UPDATE on approval_evidence. DELETE stays so request cleanup can cascade."""
     cursor.execute("""
@@ -1654,6 +1761,7 @@ def _do_init_sqlite_schema(conn):
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    install_stripe_webhook_schema(cursor)
 
     # Stage 17: Production Multi-Cluster Agent Mesh
     cursor.execute("""
@@ -2186,6 +2294,7 @@ def _init_postgres_schema():
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            install_stripe_webhook_schema(cursor)
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS mesh_nodes (
@@ -4598,6 +4707,106 @@ def db_get_developer_stripe_account(developer_id: str) -> Optional[str]:
     if rows:
         return rows[0][0]
     return None
+
+_STRIPE_PURCHASE_INSERT = """
+    INSERT INTO marketplace_ledger
+        (user_id, skill_id, amount_usd, transaction_type, provider, reference_id)
+    VALUES (?, ?, ?, 'purchase', 'stripe', ?)
+    ON CONFLICT DO NOTHING
+"""
+
+_STRIPE_INSTALL = """
+    UPDATE marketplace_skills
+    SET is_installed = 1
+    WHERE id = ? AND COALESCE(is_installed, 0) = 0
+"""
+
+# ponytail: event.created is unix seconds. Equal timestamps cannot be ordered;
+# the first applied write wins. A missing created only moves onboarding 0→1.
+_STRIPE_ACCOUNT_UPDATE = """
+    UPDATE marketplace_developers
+    SET onboarding_complete = ?,
+        stripe_event_created = ?
+    WHERE stripe_account_id = ?
+      AND (stripe_event_created IS NULL OR stripe_event_created < ?)
+"""
+
+_STRIPE_ACCOUNT_ENABLE = """
+    UPDATE marketplace_developers
+    SET onboarding_complete = 1
+    WHERE stripe_account_id = ?
+      AND COALESCE(onboarding_complete, 0) = 0
+"""
+
+
+def db_apply_stripe_checkout(
+    reference_id: str, user_id: str, skill_id: str, amount_usd: float
+) -> bool:
+    """Insert one purchase and install the skill in the same transaction.
+
+    Returns True only when this call won the ledger insert (rowcount == 1).
+    A unique conflict is an already-processed delivery, not an outage.
+    """
+    if not reference_id:
+        return False
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    backend = _get_backend()
+    insert_sql = backend.translate_placeholder(_STRIPE_PURCHASE_INSERT)
+    install_sql = backend.translate_placeholder(_STRIPE_INSTALL)
+    try:
+        with backend.connect() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(insert_sql, (user_id, skill_id, float(amount_usd), reference_id))
+                won = cur.rowcount == 1
+                if won:
+                    cur.execute(install_sql, (skill_id,))
+                conn.commit()
+                return won
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if _is_unique_violation(exc):
+                    return False
+                raise
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        if _is_unique_violation(exc):
+            return False
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
+        raise
+
+
+def db_apply_stripe_account_updated(
+    stripe_account_id: str,
+    charges_enabled: bool,
+    event_created: int | None,
+) -> int:
+    """Set onboarding from a Stripe account.updated event. Returns rowcount.
+
+    ``event_created`` is the Event ``created`` unix second. Older values do not
+    overwrite a newer one. The same second is a no-op (cannot order ties).
+    Without ``event_created``, only the 0→1 enable is applied.
+    """
+    if not stripe_account_id:
+        return 0
+    if event_created is None:
+        if not charges_enabled:
+            return 0
+        return _rowcount(_STRIPE_ACCOUNT_ENABLE, (stripe_account_id,))
+    created = int(event_created)
+    enabled = 1 if charges_enabled else 0
+    return _rowcount(
+        _STRIPE_ACCOUNT_UPDATE,
+        (enabled, created, stripe_account_id, created),
+    )
+
 
 def db_set_developer_stripe_account(developer_id: str, stripe_account_id: str, onboarding_complete: int = 0):
     existing = db_get_developer_stripe_account(developer_id)
