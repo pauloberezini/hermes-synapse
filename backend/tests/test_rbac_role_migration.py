@@ -181,6 +181,7 @@ def test_role_audit_masks_email_like_ids_in_every_column(monkeypatch):
     db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
     ensure_user(owner, role="viewer", email=owner)
     migrate_user_roles()
+    ensure_user("keeper-audit", role="admin")
     set_role(owner, "editor", actor=owner)
     blob = _audit_blob()
     assert owner not in blob
@@ -189,7 +190,7 @@ def test_role_audit_masks_email_like_ids_in_every_column(monkeypatch):
 
 
 def test_promote_demote_promote_writes_three_rows_remigration_writes_zero(monkeypatch):
-    from backend.auth import _MIGRATION_FLAG, set_role
+    from backend.auth import _MIGRATION_FLAG, ensure_user, set_role
 
     owner = "owner-repromote@example.test"
     monkeypatch.setenv("HERMES_OWNER_EMAIL", owner)
@@ -198,6 +199,7 @@ def test_promote_demote_promote_writes_three_rows_remigration_writes_zero(monkey
     db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
     migrate_user_roles()
     assert (db_mod.get_user(owner) or {}).get("role") == "admin"
+    ensure_user("keeper-repromote", role="admin")
     set_role(owner, "viewer", actor="cli")
     assert (db_mod.get_user(owner) or {}).get("role") == "viewer"
     db_mod._execute("DELETE FROM app_settings WHERE key = ?", (_MIGRATION_FLAG,))
@@ -245,7 +247,7 @@ def test_flagged_restart_creates_missing_session_subject_as_viewer(monkeypatch):
     migrate_user_roles()
     row = db_mod.get_user("orphan-sess") or {}
     assert row.get("role") == "viewer"
-    assert _chain_len() == before
+    assert _chain_len() == before + 1
     token = create_session(subject="orphan-sess")
     assert get_user_roles(token) == ["viewer"]
     resp = TestClient(app, headers={"Authorization": f"Bearer {token}"}).post(
@@ -255,7 +257,7 @@ def test_flagged_restart_creates_missing_session_subject_as_viewer(monkeypatch):
     migrate_user_roles()
     migrate_user_roles()
     assert (db_mod.get_user("orphan-sess") or {}).get("role") == "viewer"
-    assert _chain_len() == before
+    assert _chain_len() == before + 1
     assert verify_chain().ok
 
 

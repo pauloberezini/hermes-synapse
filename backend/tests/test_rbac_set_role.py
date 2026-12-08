@@ -76,6 +76,11 @@ def test_non_admin_role_change_is_403_and_audited_as_denied(monkeypatch):
     resp = _client(token).put("/api/users/target-2/role", json={"role": "admin"})
     assert resp.status_code == 403
     assert db_mod.get_user("target-2")["role"] == "viewer"
+    import backend.auth as auth
+
+    frozen = time.time() + auth.ROLE_DENY_WINDOW_S + 5
+    monkeypatch.setattr("backend.auth._now", lambda: frozen)
+    auth.flush_denied_role_change_audits()
     denied = _role_events("ROLE_CHANGE_DENIED")
     assert denied
     blob = " ".join(str(x) for row in denied for x in row)
