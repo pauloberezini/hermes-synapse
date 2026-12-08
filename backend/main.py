@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import math
 import asyncio
 import time
 import anyio
@@ -1631,6 +1632,42 @@ async def developer_onboard_api(request: Request, developer_id: str = "default_u
     )
     return {"status": "success", "onboarding_url": account_link.url}
 
+# event.created is unix seconds stored in a BIGINT column.
+_STRIPE_CREATED_MIN = -2**63
+_STRIPE_CREATED_MAX = 2**63 - 1
+
+
+def _stripe_log_token(value: object) -> str:
+    if not isinstance(value, str):
+        return "''"
+    return repr(value)
+
+
+def _stripe_created(event: dict) -> int | None:
+    """Return event.created when it is a bigint, or None if the field is absent."""
+    if "created" not in event:
+        return None
+    value = event.get("created")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            int(value)  # OverflowError or ValueError; not a finite integer
+        raise ValueError("created")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("created")
+    if not _STRIPE_CREATED_MIN <= value <= _STRIPE_CREATED_MAX:
+        raise ValueError("created")
+    return value
+
+
+def _stripe_amount_usd(amount: object) -> float:
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+        raise ValueError("amount")
+    usd = amount / 100.0
+    if isinstance(usd, float) and not math.isfinite(usd):
+        raise OverflowError("amount")
+    return usd
+
+
 @app.post("/api/marketplace/stripe/webhook")
 async def stripe_webhook_api(request: Request):
     """Handles Stripe Webhooks to update ledger and developer onboarding status."""
@@ -1674,8 +1711,8 @@ async def stripe_webhook_api(request: Request):
     def _ignore_event():
         logger.warning(
             "stripe webhook ignored; event_id=%s event_type=%s",
-            event_id,
-            event_type,
+            _stripe_log_token(event_id),
+            _stripe_log_token(event_type),
         )
         return {"status": "success"}
 
@@ -1684,39 +1721,43 @@ async def stripe_webhook_api(request: Request):
 
     from backend.database import db_apply_stripe_account_updated, db_apply_stripe_checkout
 
+    checkout_args = None
+    account_args = None
     try:
+        created = _stripe_created(event)
         if event_type == "checkout.session.completed":
             data = event.get("data")
             session = data.get("object") if isinstance(data, dict) else None
             if not isinstance(session, dict):
                 return _ignore_event()
-            amount = session.get("amount_total", 0)
-            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
-                return _ignore_event()
+            amount_usd = _stripe_amount_usd(session.get("amount_total"))
             client_ref = session.get("client_reference_id")
-            session_id = session.get("id") or ""
+            session_id = session.get("id")
+            if not isinstance(session_id, str):
+                return _ignore_event()
             if isinstance(client_ref, str) and "::" in client_ref and session_id:
                 user_id, skill_id = client_ref.split("::", 1)
                 # Session id, not event id: redelivery keeps it, and existing rows already store it.
-                db_apply_stripe_checkout(session_id, user_id, skill_id, float(amount) / 100.0)
+                checkout_args = (session_id, user_id, skill_id, amount_usd)
 
         elif event_type == "account.updated":
             data = event.get("data")
             account = data.get("object") if isinstance(data, dict) else None
             if not isinstance(account, dict):
                 return _ignore_event()
-            account_id = account.get("id") or ""
+            account_id = account.get("id")
+            if not isinstance(account_id, str):
+                return _ignore_event()
             charges = account.get("charges_enabled")
-            created = event.get("created")
-            parsed_created = None
-            if created is not None:
-                if isinstance(created, bool) or not isinstance(created, (int, float)):
-                    return _ignore_event()
-                parsed_created = int(created)
-            if account_id and "charges_enabled" in account and charges is not None:
-                db_apply_stripe_account_updated(account_id, bool(charges), parsed_created)
-    except (TypeError, ValueError, KeyError, AttributeError):
+            if account_id and "charges_enabled" in account and isinstance(charges, bool):
+                account_args = (account_id, charges, created)
+    except (OverflowError, ValueError, TypeError, KeyError, AttributeError):
         return _ignore_event()
+
+    if checkout_args is not None:
+        db_apply_stripe_checkout(*checkout_args)
+    elif account_args is not None:
+        db_apply_stripe_account_updated(*account_args)
 
     return {"status": "success"}
 

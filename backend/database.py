@@ -1029,7 +1029,7 @@ def install_atomic_state_schema(cursor) -> None:
 _stripe_reference_skip_logged = False
 
 
-def _warn_skipped_stripe_reference_index(groups: int) -> None:
+def _warn_skipped_stripe_reference_index(groups: int | str) -> None:
     global _stripe_reference_skip_logged
     if _stripe_reference_skip_logged:
         return
@@ -1038,6 +1038,25 @@ def _warn_skipped_stripe_reference_index(groups: int) -> None:
         "marketplace_ledger unique reference index skipped; duplicate_reference_groups=%s",
         groups,
     )
+
+
+def _duplicate_stripe_reference_groups(cursor) -> int:
+    cursor.execute(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT reference_id
+            FROM marketplace_ledger
+            WHERE provider = 'stripe'
+              AND transaction_type = 'purchase'
+              AND reference_id IS NOT NULL
+              AND reference_id <> ''
+            GROUP BY reference_id
+            HAVING COUNT(*) > 1
+        ) AS duplicate_reference_groups
+        """
+    )
+    row = cursor.fetchone()
+    return int(row[0] if row else 0)
 
 
 def install_stripe_webhook_schema(cursor) -> None:
@@ -1063,22 +1082,7 @@ def install_stripe_webhook_schema(cursor) -> None:
             text = str(exc).lower()
             if "duplicate column" not in text and "already exists" not in text:
                 raise
-    cursor.execute(
-        """
-        SELECT COUNT(*) FROM (
-            SELECT reference_id
-            FROM marketplace_ledger
-            WHERE provider = 'stripe'
-              AND transaction_type = 'purchase'
-              AND reference_id IS NOT NULL
-              AND reference_id <> ''
-            GROUP BY reference_id
-            HAVING COUNT(*) > 1
-        ) AS duplicate_reference_groups
-        """
-    )
-    row = cursor.fetchone()
-    groups = int(row[0] if row else 0)
+    groups = _duplicate_stripe_reference_groups(cursor)
     if groups:
         _warn_skipped_stripe_reference_index(groups)
         return
@@ -1100,6 +1104,12 @@ def install_stripe_webhook_schema(cursor) -> None:
         cursor.execute("RELEASE SAVEPOINT stripe_ledger_ref_idx")
         if not _is_unique_violation(exc):
             raise
+        try:
+            groups = _duplicate_stripe_reference_groups(cursor)
+        except Exception:
+            groups = "recount failed"
+        if not groups:
+            groups = "unknown"
         _warn_skipped_stripe_reference_index(groups)
 
 
