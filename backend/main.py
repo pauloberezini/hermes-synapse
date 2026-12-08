@@ -436,7 +436,7 @@ class UserRoleUpdate(BaseModel):
 
 @app.put("/api/users/{user_id}/role")
 async def set_user_role_api(user_id: str, payload: UserRoleUpdate, request: Request):
-    from backend.auth import check_rbac_permission, record_denied_role_change, set_role
+    from backend.auth import LastAdminError, check_rbac_permission, record_denied_role_change, set_role
     from backend.identity import current_principal
 
     auth_header = request.headers.get("Authorization") or ""
@@ -449,10 +449,24 @@ async def set_user_role_api(user_id: str, payload: UserRoleUpdate, request: Requ
     except Exception:
         pass
     if not check_rbac_permission(token, "admin"):
-        record_denied_role_change(actor, user_id, payload.role)
+        retry_after = record_denied_role_change(actor, user_id, payload.role)
+        if retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests",
+                headers={"Retry-After": str(int(retry_after))},
+            )
         raise HTTPException(status_code=403, detail="Changing user roles requires admin role")
     try:
         row = set_role(user_id, payload.role, actor=actor)
+    except LastAdminError as exc:
+        if exc.retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests",
+                headers={"Retry-After": str(int(exc.retry_after))},
+            ) from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "success", "user_id": row.get("id"), "role": row.get("role")}

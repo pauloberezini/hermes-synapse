@@ -305,8 +305,10 @@ def _resolve_otp_identity(subject: str, email: Optional[str]) -> tuple[str, Opti
 
     found = get_user_by_email(owner_email) or get_user(owner_email)
     if found:
+        warn_if_owner_email_unmatched()
         return str(found.get("id") or owner_email), found.get("email") or owner_email
     row = ensure_user(owner_email, email=owner_email)
+    note_owner_email_unmatched(owner_email)
     return str(row.get("id") or owner_email), owner_email
 
 
@@ -438,7 +440,17 @@ ROLE_HIERARCHY = {
 
 ROLE_CACHE_TTL_S = 5.0
 _MIGRATION_FLAG = "rbac_role_source_migrated"
+_OWNER_MISMATCH_FLAG = "rbac_owner_email_unmatched"
+ROLE_DENY_LIMIT = 5
+ROLE_DENY_WINDOW_S = 60
+
+
+def _now() -> float:
+    return time.time()
+
+
 _role_cache: Dict[str, tuple[float, str]] = {}
+_denial_table_backend: Any = None
 
 ACTION_MIN_ROLE = {
     "upload": "editor",
@@ -528,6 +540,8 @@ def _role_for_subject(user_id: str) -> str:
         _reraise_if_db_unavailable(e)
         raise DatabaseUnavailable("database unavailable") from e
     role = str((user or {}).get("role") or "viewer").lower()
+    if user and int(user.get("active") if user.get("active") is not None else 1) != 1:
+        role = "viewer"
     if role not in ROLE_HIERARCHY:
         role = "viewer"
     _role_cache[user_id] = (now + ROLE_CACHE_TTL_S, role)
@@ -788,6 +802,11 @@ def ensure_user(
         updates["email"] = email.strip()
     if role in ROLE_HIERARCHY and role != existing.get("role"):
         updates["role"] = role
+    if updates.get("role") and updates["role"] != "admin" and existing.get("role") == "admin":
+        from backend.database import set_user_role as db_set_user_role
+
+        if not db_set_user_role(user_id, str(updates["role"])):
+            updates.pop("role", None)
     if updates:
         upsert_user(
             user_id,
@@ -807,7 +826,10 @@ def _maybe_promote_otp_owner(subject: str, email: Optional[str]) -> None:
     from backend.database import list_users, set_user_role as db_set_user_role
 
     users = list_users()
-    if any(u.get("role") == "admin" for u in users):
+    if any(
+        u.get("role") == "admin" and int(u.get("active") if u.get("active") is not None else 1) == 1
+        for u in users
+    ):
         return
     db_set_user_role(subject, "admin")
     _invalidate_role_cache(subject)
@@ -855,6 +877,7 @@ def _audit_role_change(
     denied: bool = False,
     migration: bool = False,
     owner_selection: Optional[str] = None,
+    straggler: bool = False,
 ) -> None:
     from backend.decision_log import append as dl_append
 
@@ -867,7 +890,11 @@ def _audit_role_change(
         "old_role": old_role,
         "new_role": new_role,
     }
-    if migration:
+    if straggler:
+        event = "USER_CREATED"
+        action_name = "rbac.straggler"
+        reason = f"straggler user={logged_target} ->viewer"
+    elif migration:
         payload["reason"] = "migration"
         if owner_selection:
             payload["owner_selection"] = owner_selection
@@ -889,6 +916,14 @@ def _audit_role_change(
     )
 
 
+class LastAdminError(Exception):
+    """Refusing to remove the last active admin."""
+
+    def __init__(self, retry_after: Optional[int] = None):
+        super().__init__("At least one active admin must remain")
+        self.retry_after = retry_after
+
+
 def set_role(user_id: str, new_role: str, actor: str = "cli") -> Dict[str, Any]:
     """Set a user's role and append a ROLE_CHANGED audit event."""
     if new_role not in ROLE_HIERARCHY:
@@ -897,24 +932,221 @@ def set_role(user_id: str, new_role: str, actor: str = "cli") -> Dict[str, Any]:
 
     row = get_user(user_id) or ensure_user(user_id)
     old = str(row.get("role") or "viewer")
-    db_set_user_role(user_id, new_role)
+    if not db_set_user_role(user_id, new_role):
+        current = get_user(user_id) or {}
+        active = current.get("active")
+        still_admin = (
+            str(current.get("role") or "") == "admin"
+            and int(1 if active is None else active) == 1
+        )
+        if still_admin and new_role != "admin":
+            retry = record_denied_role_change(actor, user_id, new_role, kind="last_admin")
+            raise LastAdminError(retry)
+        if str(current.get("role") or "") != new_role:
+            raise ValueError("user not found")
     _invalidate_role_cache(user_id)
     _audit_role_change(actor, user_id, old, new_role, denied=False)
     updated = get_user(user_id) or {**row, "role": new_role}
     return updated
 
 
-def record_denied_role_change(actor: str, user_id: str, new_role: str) -> None:
-    from backend.database import get_user
+def _ensure_denial_table() -> None:
+    global _denial_table_backend
+    from backend.database import _execute, _get_backend
 
-    old = "viewer"
-    try:
-        row = get_user(user_id)
-        if row:
-            old = str(row.get("role") or "viewer")
-    except Exception:
-        pass
-    _audit_role_change(actor, user_id, old, new_role, denied=True)
+    backend = _get_backend()
+    if _denial_table_backend is backend:
+        return
+    _execute(
+        """
+        CREATE TABLE IF NOT EXISTS role_change_denials (
+            kind TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            target TEXT NOT NULL,
+            window_start INTEGER NOT NULL,
+            count INTEGER NOT NULL,
+            flushed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (kind, actor, target, window_start)
+        )
+        """
+    )
+    _denial_table_backend = backend
+
+
+def _bump_denial(kind: str, actor: str, target: str, window: int) -> int:
+    from backend.database import _execute
+
+    _ensure_denial_table()
+    _execute(
+        """
+        INSERT INTO role_change_denials (kind, actor, target, window_start, count, flushed)
+        VALUES (?, ?, ?, ?, 1, 0)
+        ON CONFLICT(kind, actor, target, window_start)
+        DO UPDATE SET count = role_change_denials.count + 1
+        """,
+        (kind, actor, target, window),
+    )
+    rows = _execute(
+        """
+        SELECT count FROM role_change_denials
+        WHERE kind = ? AND actor = ? AND target = ? AND window_start = ?
+        """,
+        (kind, actor, target, window),
+    )
+    return int(rows[0][0]) if rows else 1
+
+
+def _denial_exists(kind: str, actor: str, target: str, window: int) -> bool:
+    from backend.database import _execute
+
+    rows = _execute(
+        """
+        SELECT 1 FROM role_change_denials
+        WHERE kind = ? AND actor = ? AND target = ? AND window_start = ?
+        """,
+        (kind, actor, target, window),
+    )
+    return bool(rows)
+
+
+def _append_denial_aggregate(kind: str, actor: str, target: str, count: int) -> None:
+    from backend.decision_log import append as dl_append
+
+    if kind == "last_admin":
+        reason = f"denied last_admin user={target} count={count}"
+    else:
+        reason = f"denied user={target} count={count}"
+    dl_append(
+        "ROLE_CHANGE_DENIED",
+        request_id=0,
+        actor=actor,
+        action_name="rbac.set_role",
+        payload={"user_id": target, "count": int(count), "kind": kind},
+        bundle_hash=None,
+        reason=reason,
+        auth_method="otp",
+        actor_roles=[],
+    )
+
+
+def flush_denied_role_change_audits() -> None:
+    """Append one chain row per denied (actor, target) window that has closed."""
+    from backend.database import _execute, _rowcount
+
+    _ensure_denial_table()
+    now = int(_now())
+    cutoff = now - (now % ROLE_DENY_WINDOW_S)
+    rows = _execute(
+        """
+        SELECT kind, actor, target, window_start, count
+        FROM role_change_denials
+        WHERE flushed = 0 AND window_start < ?
+          AND actor != '*' AND target != '*'
+        """,
+        (cutoff,),
+    )
+    for kind, actor, target, window_start, count in rows:
+        _append_denial_aggregate(str(kind), str(actor), str(target), int(count))
+        _rowcount(
+            """
+            UPDATE role_change_denials SET flushed = 1
+            WHERE kind = ? AND actor = ? AND target = ? AND window_start = ? AND flushed = 0
+            """,
+            (kind, actor, target, window_start),
+        )
+    _execute(
+        """
+        UPDATE role_change_denials SET flushed = 1
+        WHERE flushed = 0 AND window_start < ? AND (actor = '*' OR target = '*')
+        """,
+        (cutoff,),
+    )
+
+
+def record_denied_role_change(
+    actor: str,
+    user_id: str,
+    new_role: str,
+    kind: str = "forbidden",
+) -> Optional[int]:
+    """Count a denied role change. Returns Retry-After seconds when limited.
+
+    The hash chain gets one aggregate row per (actor, target) window, not one
+    row per attempt. ``new_role`` is unused; the chain stores ids and a count.
+    """
+    del new_role
+    flush_denied_role_change_audits()
+    actor_id = _audit_id(_actor_label(actor))
+    target_id = _audit_id(user_id)
+    now = int(_now())
+    window = now - (now % ROLE_DENY_WINDOW_S)
+    actor_n = _bump_denial(kind, actor_id, "*", window)
+    over = actor_n > ROLE_DENY_LIMIT
+    if not over:
+        target_n = _bump_denial(kind, "*", target_id, window)
+        over = target_n > ROLE_DENY_LIMIT
+    if over:
+        if _denial_exists(kind, actor_id, target_id, window):
+            _bump_denial(kind, actor_id, target_id, window)
+    else:
+        pair_n = _bump_denial(kind, actor_id, target_id, window)
+        over = pair_n > ROLE_DENY_LIMIT
+    if over:
+        return max(1, window + ROLE_DENY_WINDOW_S - now)
+    return None
+
+
+def _warn_owner_mismatch(masked: str) -> None:
+    logger.warning(
+        "HERMES_OWNER_EMAIL matches no user; a new user would be created as viewer (%s). "
+        "Fix HERMES_OWNER_EMAIL before relying on an admin owner.",
+        masked,
+    )
+
+
+def warn_if_owner_email_unmatched() -> None:
+    """Repeat the mismatch warning on later startups and logins. No new audit row."""
+    if not _owner_email_env():
+        return
+    from backend.database import get_setting
+
+    masked = get_setting(_OWNER_MISMATCH_FLAG) or ""
+    if not masked:
+        return
+    from backend.database import get_user_by_email
+
+    found = get_user_by_email(_owner_email_env())
+    if (
+        found
+        and found.get("role") == "admin"
+        and int(found.get("active") if found.get("active") is not None else 1) == 1
+    ):
+        return
+    _warn_owner_mismatch(masked)
+
+
+def note_owner_email_unmatched(email: str) -> None:
+    """Loud warning plus one audit row. The row stores the masked address only."""
+    masked = mask_email(email)
+    _warn_owner_mismatch(masked)
+    from backend.database import get_setting, set_setting
+
+    if get_setting(_OWNER_MISMATCH_FLAG):
+        return
+    from backend.decision_log import append as dl_append
+
+    dl_append(
+        "OWNER_EMAIL_MISMATCH",
+        request_id=0,
+        actor="system",
+        action_name="rbac.owner",
+        payload={"email": masked},
+        bundle_hash=None,
+        reason=f"owner email unmatched {masked}",
+        auth_method="system",
+        actor_roles=[],
+    )
+    set_setting(_OWNER_MISMATCH_FLAG, masked)
 
 
 def warn_if_owner_unpinned() -> None:
@@ -972,15 +1204,19 @@ def migrate_user_roles() -> None:
                 "rbac migrate: created user_id=%s from auth_sessions",
                 chain_subject(str(subject)),
             )
+            if already and seed_role == "viewer":
+                _audit_role_change("system", str(subject), "viewer", "viewer", straggler=True)
 
     users = list_users()
     owner_email = _owner_email_env()
     method = "env" if owner_email else "earliest_user"
     owner_id = None
+    created_unmatched_owner = False
     if owner_email:
         found = get_user_by_email(owner_email)
         if found is None:
             found = ensure_user(owner_email, role="viewer", email=owner_email)
+            created_unmatched_owner = True
         owner_id = found.get("id")
         method = "env"
     elif users:
@@ -988,34 +1224,74 @@ def migrate_user_roles() -> None:
         owner_id = owner.get("id")
 
     if already:
+        if created_unmatched_owner and owner_email:
+            note_owner_email_unmatched(owner_email)
+        else:
+            warn_if_owner_email_unmatched()
         warn_if_owner_unpinned()
+        flush_denied_role_change_audits()
         return
 
     if owner_id:
+        owner_key = str(owner_id)
+        # Promote first so later demotions still leave this admin in place.
         for user in list_users():
             uid = str(user.get("id") or "")
-            old = str(user.get("role") or "viewer")
-            new = "admin" if uid == owner_id else "viewer"
-            if old == new:
+            if uid != owner_key:
                 continue
-            db_set_user_role(uid, new)
+            old = str(user.get("role") or "viewer")
+            if old == "admin":
+                break
+            db_set_user_role(uid, "admin")
             _invalidate_role_cache(uid)
             logger.info(
                 "rbac migrate: user_id=%s %s -> %s",
                 chain_subject(uid),
                 old,
-                new,
+                "admin",
             )
             _audit_role_change(
                 "system",
                 uid,
                 old,
-                new,
+                "admin",
+                migration=True,
+                owner_selection=method,
+            )
+            break
+        for user in list_users():
+            uid = str(user.get("id") or "")
+            if uid == owner_key:
+                continue
+            old = str(user.get("role") or "viewer")
+            if old == "viewer":
+                continue
+            if not db_set_user_role(uid, "viewer"):
+                logger.warning(
+                    "rbac migrate: kept user_id=%s role=%s",
+                    chain_subject(uid),
+                    old,
+                )
+                continue
+            _invalidate_role_cache(uid)
+            logger.info(
+                "rbac migrate: user_id=%s %s -> %s",
+                chain_subject(uid),
+                old,
+                "viewer",
+            )
+            _audit_role_change(
+                "system",
+                uid,
+                old,
+                "viewer",
                 migration=True,
                 owner_selection=method,
             )
         set_setting(_MIGRATION_FLAG, "1")
     warn_if_owner_unpinned()
+    warn_if_owner_email_unmatched()
+    flush_denied_role_change_audits()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1031,7 +1307,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     from backend.database import init_db
 
     init_db()
-    row = set_role(args.user_id, args.role, actor="cli")
+    try:
+        row = set_role(args.user_id, args.role, actor="cli")
+    except LastAdminError as exc:
+        import sys
+        print(str(exc), file=sys.stderr)
+        return 1
     print(f"user_id={row.get('id')} role={row.get('role')}")
     return 0
 

@@ -6,6 +6,9 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 
 ## 🚀 [Unreleased]
 
+### 🛡️ Role changes
+- Demoting, deactivating, or deleting the last active admin is refused. The check is one conditional update or delete while a sentinel row is locked, so two concurrent removals of the last two admins cannot both succeed. The API returns 409. Denied role-change attempts are rate-limited per actor and per target (429 with Retry-After). The decision log stores one aggregate row per window with a count, not one row per attempt. If `HERMES_OWNER_EMAIL` matches no user and a viewer would be created, startup and login log a warning and the decision log records the masked address once. A session subject created as viewer after upgrade is recorded once.
+
 ### 🛡️ Stripe webhook idempotency
 - `checkout.session.completed` writes one ledger purchase per Checkout Session id and installs the skill in that same transaction. A replay or a concurrent delivery is a no-op and still returns success. `account.updated` applies onboarding only when `event.created` is newer than the stored second; the same second cannot be ordered, and a missing `created` only moves onboarding from 0 to 1. A newer `account.updated` with `charges_enabled` false sets onboarding incomplete again, matching the account state Stripe sent. Startup adds `idx_marketplace_ledger_stripe_reference` when Stripe purchase references are not already duplicated, and adds `marketplace_developers.stripe_event_created`. Duplicate references skip the index with one count-only warning per process. Reverse with `DROP INDEX IF EXISTS idx_marketplace_ledger_stripe_reference` and `ALTER TABLE marketplace_developers DROP COLUMN stripe_event_created`.
 
