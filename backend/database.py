@@ -1026,6 +1026,20 @@ def install_atomic_state_schema(cursor) -> None:
     """)
 
 
+_stripe_reference_skip_logged = False
+
+
+def _warn_skipped_stripe_reference_index(groups: int) -> None:
+    global _stripe_reference_skip_logged
+    if _stripe_reference_skip_logged:
+        return
+    _stripe_reference_skip_logged = True
+    logger.warning(
+        "marketplace_ledger unique reference index skipped; duplicate_reference_groups=%s",
+        groups,
+    )
+
+
 def install_stripe_webhook_schema(cursor) -> None:
     """Unique Stripe purchase reference plus onboarding event watermark.
 
@@ -1066,10 +1080,7 @@ def install_stripe_webhook_schema(cursor) -> None:
     row = cursor.fetchone()
     groups = int(row[0] if row else 0)
     if groups:
-        logger.warning(
-            "marketplace_ledger unique reference index skipped; duplicate_reference_groups=%s",
-            groups,
-        )
+        _warn_skipped_stripe_reference_index(groups)
         return
     cursor.execute("SAVEPOINT stripe_ledger_ref_idx")
     try:
@@ -1089,10 +1100,7 @@ def install_stripe_webhook_schema(cursor) -> None:
         cursor.execute("RELEASE SAVEPOINT stripe_ledger_ref_idx")
         if not _is_unique_violation(exc):
             raise
-        logger.warning(
-            "marketplace_ledger unique reference index skipped; duplicate_reference_groups=%s",
-            groups,
-        )
+        _warn_skipped_stripe_reference_index(groups)
 
 
 def _marketplace_developer_columns(cursor) -> set[str]:

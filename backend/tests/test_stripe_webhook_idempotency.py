@@ -482,9 +482,66 @@ def test_bad_signature_is_still_rejected(webhook_secret: str) -> None:
     event = _checkout_event("evt_bad", "cs_bad", "user_bad", "skill_bad")
     response = _post(event, webhook_secret, signature="t=1,v1=deadbeef")
     assert response.status_code == 400
+    assert response.json() == {"detail": "invalid signature"}
+    assert "payload" not in response.text.lower()
     with pytest.raises(HTTPException) as raised:
         _deliver(event, "not-the-secret")
     assert raised.value.status_code == 400
+    assert raised.value.detail == "invalid signature"
+
+
+def test_missing_webhook_secret_returns_503(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    import backend.main as main_mod
+
+    monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
+    main_mod._stripe_webhook_secret_warned = False
+    caplog.set_level(logging.WARNING, logger="hermes.main")
+    caplog.clear()
+    event = _checkout_event("evt_no_secret", "cs_no_secret", "user_no_secret", "skill_no_secret")
+    first = _post(event, "unused")
+    second = _post(event, "unused")
+    assert first.status_code == second.status_code == 503
+    assert first.json() == second.json() == {"status": "unavailable"}
+    blob = first.text + second.text
+    assert "secret" not in blob.lower()
+    assert "configured" not in blob.lower()
+    warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING and "stripe webhook" in r.message]
+    assert len(warnings) == 1
+
+
+def test_signed_malformed_event_writes_nothing(webhook_secret: str, caplog: pytest.LogCaptureFixture) -> None:
+    import backend.database as db
+
+    skill = "skill_malformed"
+    session_id = "cs_malformed"
+    account_id = "acct_malformed"
+    with _backend("sqlite"):
+        _skill(db, skill)
+        _developer(db, account_id)
+        caplog.set_level(logging.WARNING, logger="hermes.main")
+        caplog.clear()
+        missing_type = {"id": "evt_no_type", "object": "event", "data": {"object": {}}}
+        null_amount = _checkout_event("evt_null_amount", session_id, USER_MARKER, skill)
+        null_amount["data"]["object"]["amount_total"] = None
+        bad_created = _account_event("evt_bad_created", account_id, True, 10)
+        bad_created["created"] = "not-a-number"
+        for event in (missing_type, null_amount, bad_created):
+            response = _post(event, webhook_secret)
+            assert response.status_code == 200
+            assert response.json() == {"status": "success"}
+        assert _ledger_count(db, session_id) == 0
+        assert _onboarding(db, account_id) == 0
+        blob = "\n".join(r.getMessage() for r in caplog.records)
+        assert "evt_no_type" in blob
+        assert "evt_null_amount" in blob
+        assert "checkout.session.completed" in blob
+        assert "evt_bad_created" in blob
+        assert "account.updated" in blob
+        assert USER_MARKER not in blob
+        assert "not-a-number" not in blob
+        assert session_id not in blob
+        db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", (skill,))
+        db._execute("DELETE FROM marketplace_developers WHERE stripe_account_id = ?", (account_id,))
 
 
 @pytest.mark.parametrize("db_kind", DB_KINDS)
@@ -540,6 +597,8 @@ def test_schema_skips_index_when_duplicate_references_exist(
                 )
         caplog.set_level(logging.WARNING)
         caplog.clear()
+        db._stripe_reference_skip_logged = False
+        db.init_db()
         db.init_db()
         assert not _index_present(db)
         assert _has_column(db, "marketplace_developers", "stripe_event_created")

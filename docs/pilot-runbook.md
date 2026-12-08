@@ -323,7 +323,38 @@ DROP INDEX IF EXISTS idx_marketplace_ledger_stripe_reference;
 ALTER TABLE marketplace_developers DROP COLUMN stripe_event_created;
 ```
 
-`event.created` is a unix second. Two `account.updated` events in the same second cannot be ordered; the first one applied wins. An event with no `created` never clears onboarding.
+`event.created` is a unix second. Two `account.updated` events in the same second cannot be ordered; the first one applied wins. An event with no `created` never clears onboarding. A newer event with `charges_enabled` false sets onboarding incomplete again.
+
+**If the purchase index was skipped.** The warning `duplicate_reference_groups=N` means N checkout session ids are stored on more than one purchase row. Keep the row with the smallest `id` for each session id, delete the extras, then restart the backend. The next start creates `idx_marketplace_ledger_stripe_reference` when no purchase reference is repeated.
+
+```sql
+SELECT reference_id, COUNT(*) AS copies
+FROM marketplace_ledger
+WHERE provider = 'stripe'
+  AND transaction_type = 'purchase'
+  AND reference_id <> ''
+GROUP BY reference_id
+HAVING COUNT(*) > 1;
+
+DELETE FROM marketplace_ledger
+WHERE id IN (
+  SELECT id FROM (
+    SELECT id
+    FROM marketplace_ledger
+    WHERE provider = 'stripe'
+      AND transaction_type = 'purchase'
+      AND reference_id <> ''
+      AND id NOT IN (
+        SELECT MIN(id)
+        FROM marketplace_ledger
+        WHERE provider = 'stripe'
+          AND transaction_type = 'purchase'
+          AND reference_id <> ''
+        GROUP BY reference_id
+      )
+  ) AS extra_purchase_rows
+);
+```
 
 **Upgrade note:** On first start after upgrading, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Demotion rows are recorded on that first migration from main. Later restarts do not grant admin to a session subject that has no users row; those subjects are created as viewer. Set `HERMES_OWNER_EMAIL` before upgrading. If it is unset, the earliest user becomes admin and a startup WARNING names them. After the upgrade, re-grant editor/operator/admin with `python -m backend.auth set-role` or `PUT /api/users/{id}/role`. Tokens carrying a roles claim no longer grant that role. Actor identifiers and free text in the decision log are masked at write time (email-like values look like `o***@domain`).
 
