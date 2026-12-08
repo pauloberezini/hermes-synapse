@@ -189,10 +189,10 @@ async def test_marketplace_payout_engine():
     
     # 3. Test Developer Earnings (15% platform fee)
     earnings = await payout_engine.get_developer_earnings("test_dev_1")
-    assert earnings["total_earnings_usd"] == 17.0  # 20.0 * 0.85
+    assert earnings["total_earnings_usd"] == 18.0  # 20.0 * 0.90
     assert len(earnings["skills_breakdown"]) >= 1
     assert earnings["skills_breakdown"][0]["gross_revenue"] == 20.0
-    assert earnings["skills_breakdown"][0]["net_earnings"] == 17.0
+    assert earnings["skills_breakdown"][0]["net_earnings"] == 18.0
     
     # 4. Test User Billing Usage
     usage = await payout_engine.get_billing_usage("test_user_1")

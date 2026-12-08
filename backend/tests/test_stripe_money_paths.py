@@ -104,13 +104,13 @@ async def test_earnings_count_payment_and_purchase_once(db_kind: str) -> None:
         by_skill = {row["skill_id"]: row for row in earnings["skills_breakdown"]}
 
         assert by_skill[pay_skill]["gross_revenue"] == 20.0
-        assert by_skill[pay_skill]["net_earnings"] == 17.0
+        assert by_skill[pay_skill]["net_earnings"] == 18.0
         assert by_skill[buy_skill]["gross_revenue"] == 20.0
-        assert by_skill[buy_skill]["net_earnings"] == 17.0
+        assert by_skill[buy_skill]["net_earnings"] == 18.0
         assert by_skill[only_skill]["gross_revenue"] == 20.0
-        assert by_skill[only_skill]["net_earnings"] == 17.0
+        assert by_skill[only_skill]["net_earnings"] == 18.0
         assert foreign not in by_skill
-        assert earnings["total_earnings_usd"] == 51.0
+        assert earnings["total_earnings_usd"] == 54.0
 
         usage = await payout_engine.get_billing_usage(user_mix)
         spent = {row["skill_id"]: row["total_spent_usd"] for row in usage["skills_breakdown"]}
@@ -325,12 +325,222 @@ def test_concurrent_onboarding_creates_one_account(
         assert all(not thread.is_alive() for thread in threads)
         assert not errors, errors
         assert len(results) == _WORKERS
-        assert all(isinstance(item, dict) and item.get("status") == "success" for item in results)
+
+        def _code(item: object) -> int:
+            if isinstance(item, dict) and item.get("status") == "success":
+                return 200
+            return int(getattr(item, "status_code", 0) or 0)
+
+        codes = [_code(item) for item in results]
+        assert codes.count(200) == 1
+        assert codes.count(409) == _WORKERS - 1
         assert len(created) == 1
         assert created[0]["idempotency_key"]
+        assert created[0]["metadata"]["developer_id"] == dev
         stored = _stored_account(db, dev)
         assert stored == "acct_conc_1"
         again = asyncio.run(developer_onboard_api(_admin_request(token), developer_id=dev))
         assert again["status"] == "success"
         assert len(created) == 1
         assert _stored_account(db, dev) == stored
+
+
+def test_checkout_keys_differ_by_authenticated_subject(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stripe
+    from fastapi.testclient import TestClient
+
+    from backend.auth import create_session, ensure_user
+    from backend.main import app
+
+    import backend.database as db
+
+    skill = "skill_subject_key"
+    author = "dev_subject_key"
+    _skill(db, skill, author)
+    db._execute("DELETE FROM marketplace_developers WHERE developer_id = ?", (author,))
+    db.db_set_developer_stripe_account(author, "acct_subject", 1)
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_local_not_a_real_key")
+    calls: list[dict] = []
+
+    def _create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(id="cs_subject", url="https://checkout.test/subject")
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", _create)
+    url = (
+        f"/api/marketplace/skills/{skill}/checkout"
+        "?redirect_url=https://app.example/return&request_nonce=same-nonce"
+    )
+    with TestClient(app) as client:
+        ensure_user("buyer_a", role="admin")
+        ensure_user("buyer_b", role="admin")
+        first = client.post(url, headers={"Authorization": f"Bearer {create_session(subject='buyer_a')}"})
+        second = client.post(url, headers={"Authorization": f"Bearer {create_session(subject='buyer_b')}"})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert calls[0]["client_reference_id"] == f"buyer_a::{skill}"
+    assert calls[1]["client_reference_id"] == f"buyer_b::{skill}"
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+
+
+@pytest.mark.asyncio
+async def test_checkout_key_changes_when_display_name_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stripe
+
+    from backend.marketplace.billing_adapter import StripeBillingAdapter
+
+    import backend.database as db
+
+    skill = "skill_rename_key"
+    author = "dev_rename_key"
+    _skill(db, skill, author)
+    db._execute("DELETE FROM marketplace_developers WHERE developer_id = ?", (author,))
+    db.db_set_developer_stripe_account(author, "acct_rename", 1)
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_local_not_a_real_key")
+    calls: list[dict] = []
+
+    def _create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(id="cs_rename", url="https://checkout.test/rename")
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", _create)
+    adapter = StripeBillingAdapter()
+    redirect = "https://app.example/return"
+    await adapter.create_checkout_session("buyer", skill, redirect, "nonce-name")
+    db._execute("UPDATE marketplace_skills SET display_name = ? WHERE id = ?", ("Renamed Skill", skill))
+    await adapter.create_checkout_session("buyer", skill, redirect, "nonce-name")
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+    names = [
+        call["line_items"][0]["price_data"]["product_data"]["name"]
+        for call in calls
+    ]
+    assert names == [skill, "Renamed Skill"]
+
+
+@pytest.mark.asyncio
+async def test_checkout_fee_matches_payout_net(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One purchase: checkout application fee equals the payout deduction."""
+    import stripe
+
+    from backend.marketplace.billing_adapter import StripeBillingAdapter
+    from backend.marketplace.payouts import payout_engine
+
+    import backend.database as db
+
+    skill = "skill_fee_parity"
+    author = "dev_fee_parity"
+    _skill(db, skill, author, price=1.11)
+    db._execute("DELETE FROM marketplace_developers WHERE developer_id = ?", (author,))
+    db.db_set_developer_stripe_account(author, "acct_fee", 1)
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_local_not_a_real_key")
+    monkeypatch.delenv("PLATFORM_FEE_BPS", raising=False)
+    calls: list[dict] = []
+
+    def _create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(id="cs_fee", url="https://checkout.test/fee")
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", _create)
+    adapter = StripeBillingAdapter()
+    await adapter.create_checkout_session("buyer_fee", skill, "https://app.example/return", "nonce-fee")
+    unit = calls[0]["line_items"][0]["price_data"]["unit_amount"]
+    fee = calls[0]["payment_intent_data"]["application_fee_amount"]
+    _ledger(db, "buyer_fee", skill, unit / 100, "purchase")
+    earnings = await payout_engine.get_developer_earnings(author)
+    gross_cents = int(round(earnings["skills_breakdown"][0]["gross_revenue"] * 100))
+    net_cents = int(round(earnings["total_earnings_usd"] * 100))
+    assert gross_cents == unit
+    assert fee == gross_cents - net_cents
+    assert net_cents == unit - fee
+    assert unit == 111
+    assert fee == 11
+
+
+def test_platform_fee_bps_rejects_out_of_range(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.marketplace.fees import platform_fee_bps
+
+    monkeypatch.setenv("PLATFORM_FEE_BPS", "10001")
+    with pytest.raises(ValueError):
+        platform_fee_bps()
+    monkeypatch.setenv("PLATFORM_FEE_BPS", "nope")
+    with pytest.raises(ValueError):
+        platform_fee_bps()
+    monkeypatch.setenv("PLATFORM_FEE_BPS", "1000")
+    assert platform_fee_bps() == 1000
+
+
+@pytest.mark.parametrize("db_kind", DB_KINDS)
+def test_legacy_setter_keeps_account_stored_by_a_later_writer(db_kind: str) -> None:
+    import backend.database as db
+
+    dev = f"dev_legacy_{db_kind}"
+    with _backend(db_kind):
+        db._execute("DELETE FROM marketplace_developers WHERE developer_id = ?", (dev,))
+        assert db.db_get_developer_stripe_account(dev) is None
+        db.db_set_developer_stripe_account(dev, "acct_new", 0)
+        db.db_set_developer_stripe_account(dev, "acct_old", 0)
+        assert db.db_get_developer_stripe_account(dev) == "acct_new"
+
+        start = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def _set(account_id: str) -> None:
+            start.wait(timeout=10)
+            try:
+                db.db_set_developer_stripe_account(dev + "_race", account_id, 0)
+            except Exception as exc:
+                errors.append(exc)
+
+        db._execute("DELETE FROM marketplace_developers WHERE developer_id = ?", (dev + "_race",))
+        threads = [
+            threading.Thread(target=_set, args=("acct_race_a",)),
+            threading.Thread(target=_set, args=("acct_race_b",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert not errors, errors
+        stored = db.db_get_developer_stripe_account(dev + "_race")
+        assert stored in {"acct_race_a", "acct_race_b"}
+        db.db_set_developer_stripe_account(dev + "_race", "acct_race_c", 0)
+        assert db.db_get_developer_stripe_account(dev + "_race") == stored
+
+
+@pytest.mark.parametrize("db_kind", DB_KINDS)
+def test_stale_connect_claim_can_be_taken(
+    db_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stripe
+
+    from backend.main import developer_onboard_api
+
+    import backend.database as db
+
+    dev = f"dev_stale_{db_kind}"
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_local_not_a_real_key")
+    calls: list[dict] = []
+
+    def _create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(id="acct_after_stale")
+
+    monkeypatch.setattr(stripe.Account, "create", _create)
+    monkeypatch.setattr(
+        stripe.AccountLink,
+        "create",
+        lambda **_kwargs: SimpleNamespace(url="https://connect.test/link"),
+    )
+    with _backend(db_kind):
+        db._execute("DELETE FROM marketplace_developers WHERE developer_id = ?", (dev,))
+        db._execute(
+            "INSERT INTO marketplace_developers "
+            "(developer_id, stripe_account_id, onboarding_complete, stripe_claim_token, stripe_claim_at) "
+            "VALUES (?, '', 0, 'old-token', 0)",
+            (dev,),
+        )
+        token = _admin_token()
+        result = asyncio.run(developer_onboard_api(_admin_request(token), developer_id=dev))
+        assert result["status"] == "success"
+        assert len(calls) == 1
+        assert _stored_account(db, dev) == "acct_after_stale"

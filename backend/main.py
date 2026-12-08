@@ -1556,10 +1556,11 @@ async def checkout_skill_billing_api(
 ):
     """Generates payment checkout session via configured BillingAdapter (Phase 5)."""
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
+    from backend.identity import current_principal
     from backend.marketplace.billing_adapter import get_billing_adapter
     adapter = get_billing_adapter()
     session = await adapter.create_checkout_session(
-        user_id="default_user",
+        user_id=current_principal(request).subject,
         skill_id=skill_id,
         redirect_url=redirect_url,
         request_nonce=request_nonce,
@@ -1616,13 +1617,21 @@ async def developer_onboard_api(request: Request, developer_id: str = "default_u
         return JSONResponse(status_code=501, content={"status": "error", "message": "Stripe is not installed in this environment."})
     import os
     from fastapi.responses import JSONResponse
+    from backend.database import ConnectClaimInProgress
     from backend.marketplace.billing_adapter import ensure_developer_connect_account
 
     stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
     if not stripe.api_key:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Stripe is not configured on this server."})
 
-    account_id = ensure_developer_connect_account(developer_id)
+    try:
+        account_id = ensure_developer_connect_account(developer_id)
+    except ConnectClaimInProgress:
+        return JSONResponse(
+            status_code=409,
+            content={"status": "retry"},
+            headers={"Retry-After": "2"},
+        )
     account_link = stripe.AccountLink.create(
         account=account_id,
         refresh_url=redirect_url + "?onboard=refresh",

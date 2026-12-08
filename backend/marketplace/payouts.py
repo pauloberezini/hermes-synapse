@@ -1,14 +1,8 @@
-import os
-import logging
-from typing import Dict, Any, List
+from typing import Any, Dict
 from backend.database import _execute
-
-logger = logging.getLogger(__name__)
+from backend.marketplace.fees import cents_to_usd, platform_fee_bps, split_fee_cents, usd_to_cents
 
 class PayoutEngine:
-    def __init__(self, platform_fee_percent: float = 0.15):
-        self.platform_fee_percent = platform_fee_percent
-
     async def get_developer_earnings(self, developer_id: str) -> Dict[str, Any]:
         """
         Calculate total earnings for a developer across all their skills.
@@ -32,24 +26,26 @@ class PayoutEngine:
             (*skill_ids,)
         )
         
-        total_earnings = 0.0
+        total_earnings = 0
         breakdown = []
         for entry in ledger_entries:
             skill_id = entry["skill_id"] if isinstance(entry, dict) else entry[0]
             gross = entry["gross_revenue"] if isinstance(entry, dict) else entry[1]
-            gross = float(gross or 0.0)
-            net = gross * (1.0 - self.platform_fee_percent)
-            total_earnings += net
+            gross_cents = usd_to_cents(float(gross or 0.0))
+            _fee_cents, net_cents = split_fee_cents(gross_cents)
+            total_earnings += net_cents
             breakdown.append({
                 "skill_id": skill_id,
-                "gross_revenue": gross,
-                "net_earnings": round(net, 2)
+                "gross_revenue": cents_to_usd(gross_cents),
+                "net_earnings": cents_to_usd(net_cents),
             })
-            
+
+        bps = platform_fee_bps()
         return {
             "developer_id": developer_id,
-            "total_earnings_usd": round(total_earnings, 2),
-            "platform_fee_percent": self.platform_fee_percent,
+            "total_earnings_usd": cents_to_usd(total_earnings),
+            "platform_fee_bps": bps,
+            "platform_fee_percent": bps / 10000,
             "skills_breakdown": breakdown
         }
 

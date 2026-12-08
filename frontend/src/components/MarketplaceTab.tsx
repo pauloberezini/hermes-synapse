@@ -197,6 +197,32 @@ const SORT_OPTIONS = [
   { value: 'category', label: 'Category' },
 ];
 
+export function checkoutRequestUrl(skillId: string, redirectUrl: string, nonce: string): string {
+  const params = new URLSearchParams({
+    redirect_url: redirectUrl,
+    request_nonce: nonce,
+  });
+  return `/api/marketplace/skills/${skillId}/checkout?${params.toString()}`;
+}
+
+/** One nonce per checkout. A failed attempt retries that same URL. */
+export async function requestCheckout(
+  skillId: string,
+  redirectUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
+  const nonce = crypto.randomUUID();
+  const url = checkoutRequestUrl(skillId, redirectUrl, nonce);
+  const send = () => fetchImpl(url, { method: 'POST' });
+  try {
+    const first = await send();
+    if (first.ok) return first;
+  } catch {
+    // The retry below reuses this nonce.
+  }
+  return send();
+}
+
 // ─── Individual Skill Card ───────────────────────────────────────────────────
 function SkillCard({ skill, onInstall, onUninstall, viewMode = 'grid' }: { skill: any; onInstall: (id: string) => void; onUninstall: (id: string) => void; viewMode?: 'grid' | 'list' }) {
   const [actionLoading, setActionLoading] = useState(false);
@@ -207,9 +233,7 @@ function SkillCard({ skill, onInstall, onUninstall, viewMode = 'grid' }: { skill
     setActionLoading(true);
     if (skill.price_type !== 'free') {
       try {
-        const res = await fetch(`/api/marketplace/skills/${skill.id}/checkout?redirect_url=${encodeURIComponent(window.location.href)}`, {
-          method: 'POST'
-        });
+        const res = await requestCheckout(skill.id, window.location.href);
         if (res.ok) {
           const data = await res.json();
           if (data.checkout_url) {

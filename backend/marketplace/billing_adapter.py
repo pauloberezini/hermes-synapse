@@ -15,7 +15,14 @@ try:
     import stripe
 except ImportError:
     stripe = None
-from backend.database import _execute, db_claim_developer_stripe_account, db_get_developer_stripe_account
+from backend.database import (
+    _execute,
+    db_begin_connect_claim,
+    db_finish_connect_claim,
+    db_get_developer_stripe_account,
+    db_release_connect_claim,
+)
+from backend.marketplace.fees import split_fee_cents, usd_to_cents
 
 logger = logging.getLogger(__name__)
 
@@ -136,20 +143,29 @@ class StripeBillingAdapter(BaseBillingAdapter):
         if not stripe_account_id:
             raise ValueError("Skill author has not configured Stripe payouts")
 
-        unit_amount = int(skill['price_usd'] * 100)
+        unit_amount = usd_to_cents(skill['price_usd'])
         success_url = redirect_url + "?checkout=success&skill_id=" + skill_id
         cancel_url = redirect_url + "?checkout=canceled"
+        display_name = str(skill['display_name'] or "")
+        description = f"Lifetime access to {display_name} skill on Hermes Marketplace"
+        fee_cents, _developer_net = split_fee_cents(unit_amount)
         nonce = _request_nonce(request_nonce)
-        # Same user, skill, price, destination, urls, and nonce reuse one Checkout Session.
+        # Every value sent on the Session is in the key, so a changed param is a new key.
         idempotency_key = _stripe_idempotency_key(
             "checkout_",
             user_id,
             skill_id,
             nonce,
             str(unit_amount),
+            str(fee_cents),
             stripe_account_id,
             success_url,
             cancel_url,
+            display_name,
+            description,
+            "usd",
+            "payment",
+            "1",
         )
 
         # Create Stripe Checkout Session
@@ -160,8 +176,8 @@ class StripeBillingAdapter(BaseBillingAdapter):
                     'currency': 'usd',
                     'unit_amount': unit_amount,
                     'product_data': {
-                        'name': skill['display_name'],
-                        'description': f"Lifetime access to {skill['display_name']} skill on Hermes Marketplace",
+                        'name': display_name,
+                        'description': description,
                     },
                 },
                 'quantity': 1,
@@ -170,7 +186,7 @@ class StripeBillingAdapter(BaseBillingAdapter):
             success_url=success_url,
             cancel_url=cancel_url,
             payment_intent_data={
-                'application_fee_amount': int(skill['price_usd'] * 100 * 0.1), # 10% platform fee
+                'application_fee_amount': fee_cents,
                 'transfer_data': {
                     'destination': stripe_account_id,
                 },
@@ -185,27 +201,41 @@ class StripeBillingAdapter(BaseBillingAdapter):
         }
 
 
+def _create_connect_account(developer_id: str) -> str:
+    account = stripe.Account.create(
+        type="express",
+        capabilities={
+            "card_payments": {"requested": True},
+            "transfers": {"requested": True},
+        },
+        metadata={"developer_id": developer_id},
+        idempotency_key=_stripe_idempotency_key("connect_", developer_id),
+    )
+    account_id = getattr(account, "id", None)
+    if not isinstance(account_id, str) or not account_id.strip():
+        raise ValueError("stripe account id missing")
+    return account_id
+
+
 def ensure_developer_connect_account(developer_id: str) -> str:
-    """Return the stored Connect account id, creating one Stripe account at most."""
+    """Return the stored Connect account id, creating one Stripe account at most.
+
+    The database claim is committed before the Stripe call. A fresh claim from
+    another request raises ConnectClaimInProgress.
+    """
     if stripe is None:
         raise ImportError("Stripe is not installed. Run `pip install stripe` to use StripeBillingAdapter.")
     stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
 
-    def _create() -> str:
-        account = stripe.Account.create(
-            type="express",
-            capabilities={
-                "card_payments": {"requested": True},
-                "transfers": {"requested": True},
-            },
-            idempotency_key=_stripe_idempotency_key("connect_", developer_id),
-        )
-        account_id = getattr(account, "id", None)
-        if not isinstance(account_id, str) or not account_id.strip():
-            raise ValueError("stripe account id missing")
-        return account_id
-
-    return db_claim_developer_stripe_account(developer_id, _create)
+    kind, value = db_begin_connect_claim(developer_id)
+    if kind == "ready":
+        return value
+    try:
+        account_id = _create_connect_account(developer_id)
+    except Exception:
+        db_release_connect_claim(developer_id, value)
+        raise
+    return db_finish_connect_claim(developer_id, value, account_id)
 
 
 def get_billing_adapter() -> BaseBillingAdapter:
