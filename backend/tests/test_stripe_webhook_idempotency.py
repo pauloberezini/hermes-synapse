@@ -612,3 +612,52 @@ def test_schema_skips_index_when_duplicate_references_exist(
         db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", ("skill_do_not_log",))
         db.init_db()
         assert _index_present(db)
+
+
+class _RaceCursor:
+    """Count says no duplicates, then index creation hits a unique violation."""
+
+    def __init__(self) -> None:
+        self.sql = ""
+        self.counts: list[int] = []
+
+    def execute(self, sql: str, _params=None) -> None:
+        self.sql = sql
+        if "CREATE UNIQUE INDEX" in sql and "idx_marketplace_ledger_stripe_reference" in sql:
+            raise UniqueViolation("unique constraint")
+
+    def fetchone(self):
+        if "duplicate_reference_groups" not in self.sql:
+            return None
+        # First read is the pre-check. The next read is the post-failure recount.
+        value = 0 if not self.counts else 2
+        self.counts.append(value)
+        return (value,)
+
+    def fetchall(self):
+        if "table_info" in self.sql.lower() or "information_schema.columns" in self.sql.lower():
+            return [(0, "stripe_event_created", "bigint")]
+        return []
+
+
+class UniqueViolation(Exception):
+    pass
+
+
+def test_index_race_warning_recounts_duplicates(caplog: pytest.LogCaptureFixture) -> None:
+    import backend.database as db
+
+    cursor = _RaceCursor()
+    previous = db._stripe_reference_skip_logged
+    db._stripe_reference_skip_logged = False
+    caplog.set_level(logging.WARNING, logger="hermes.database")
+    caplog.clear()
+    try:
+        db.install_stripe_webhook_schema(cursor)
+        db.install_stripe_webhook_schema(cursor)
+    finally:
+        db._stripe_reference_skip_logged = previous
+    matches = [r.getMessage() for r in caplog.records if "duplicate_reference_groups=" in r.getMessage()]
+    assert matches == ["marketplace_ledger unique reference index skipped; duplicate_reference_groups=2"]
+    assert len(cursor.counts) >= 2
+    assert "duplicate_reference_groups=0" not in matches[0]
