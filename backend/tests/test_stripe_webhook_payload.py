@@ -215,6 +215,48 @@ def test_bigint_bounds_still_apply(db_kind: str, webhook_secret: str) -> None:
 
 
 @pytest.mark.parametrize("db_kind", DB_KINDS)
+def test_omitted_amount_total_writes_nothing(db_kind: str, webhook_secret: str) -> None:
+    import backend.database as db
+
+    skill = f"skill_omit_amount_{db_kind}"
+    session_id = f"cs_omit_amount_{db_kind}"
+    event = _checkout_event(f"evt_omit_amount_{db_kind}", session_id, USER_MARKER, skill, cents=500)
+    del event["data"]["object"]["amount_total"]
+    with _backend(db_kind):
+        _skill(db, skill)
+        response = _post(event, webhook_secret)
+        assert response.status_code == 200
+        assert response.json() == {"status": "success"}
+        assert _ledger_count(db, session_id) == 0
+        assert _installed(db, skill) == 0
+        assert not db.db_is_down()
+        db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", (skill,))
+
+
+@pytest.mark.parametrize("db_kind", DB_KINDS)
+def test_explicit_zero_amount_still_writes(db_kind: str, webhook_secret: str) -> None:
+    import backend.database as db
+
+    skill = f"skill_zero_amount_{db_kind}"
+    session_id = f"cs_zero_amount_{db_kind}"
+    event = _checkout_event(f"evt_zero_amount_{db_kind}", session_id, "user_zero", skill, cents=0)
+    with _backend(db_kind):
+        _skill(db, skill)
+        response = _post(event, webhook_secret)
+        assert response.status_code == 200
+        assert response.json() == {"status": "success"}
+        assert _ledger_count(db, session_id) == 1
+        stored = db._execute(
+            "SELECT amount_usd FROM marketplace_ledger WHERE reference_id = ?",
+            (session_id,),
+        )
+        assert float(stored[0][0]) == 0.0
+        assert _installed(db, skill) == 1
+        assert not db.db_is_down()
+        db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", (skill,))
+
+
+@pytest.mark.parametrize("db_kind", DB_KINDS)
 @pytest.mark.parametrize("case", BAD_AMOUNTS)
 def test_bad_amount_writes_no_ledger_or_install(
     db_kind: str,
@@ -348,6 +390,45 @@ def test_checkout_session_id_must_be_str(
         assert _installed(db, skill) == 0
         assert not db.db_is_down()
         db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", (skill,))
+
+
+@pytest.mark.parametrize("db_kind", DB_KINDS)
+def test_log_escapes_event_type_line_breaks(
+    db_kind: str,
+    webhook_secret: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import backend.database as db
+
+    skill = f"skill_type_nl_{db_kind}"
+    session_id = f"cs_type_nl_{db_kind}"
+    event = _checkout_event("evt_type_nl", session_id, USER_MARKER, skill, cents=500)
+    event["type"] = "checkout.session.completed\r\nINFO forged_type"
+    event["created"] = "not-a-timestamp"
+    caplog.set_level(logging.WARNING, logger="hermes.main")
+    caplog.clear()
+    with _backend(db_kind):
+        _skill(db, skill)
+        response = _post(event, webhook_secret)
+        assert response.status_code == 200
+        assert _ledger_count(db, session_id) == 0
+        assert _installed(db, skill) == 0
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.WARNING and "stripe webhook ignored" in record.getMessage()
+        ]
+        assert warnings
+        for message in warnings:
+            assert "\n" not in message
+            assert "\r" not in message
+            assert "checkout.session.completed" in message
+            assert "forged_type" in message
+        blob = "\n".join(warnings)
+        assert USER_MARKER not in blob
+        assert session_id not in blob
+        assert "not-a-timestamp" not in blob
+        assert not db.db_is_down()
 
 
 @pytest.mark.parametrize("db_kind", DB_KINDS)

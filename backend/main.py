@@ -1716,7 +1716,7 @@ async def stripe_webhook_api(request: Request):
             session = data.get("object") if isinstance(data, dict) else None
             if not isinstance(session, dict):
                 return _ignore_event()
-            amount_usd = _stripe_amount_usd(session.get("amount_total", 0))
+            amount_usd = _stripe_amount_usd(session.get("amount_total"))
             client_ref = session.get("client_reference_id")
             session_id = session.get("id")
             if not isinstance(session_id, str):
