@@ -20,6 +20,20 @@ from backend.tools import execute_tool, is_invalid_tool_name
 
 # Display name only. The approval match key stays the session id passed to gate_tool.
 agent_name_ctx: ContextVar[str] = ContextVar("agent_name", default="")
+# Buyer for marketplace entitlement. Set from the authenticated session subject.
+_billing_buyer: ContextVar[str | None] = ContextVar("billing_buyer", default=None)
+
+
+def billing_buyer_subject() -> str:
+    """Session subject when one was bound, otherwise the single-user subject.
+
+    Purchases made before per-user checkout are stored under that single-user
+    subject. Callers that have an authenticated subject must set it.
+    """
+    subject = _billing_buyer.get()
+    if isinstance(subject, str) and subject.strip():
+        return subject
+    return "default_user"
 
 
 @contextmanager
@@ -585,22 +599,33 @@ class JarvisAgent:
         db.clear_chat_history(session_id)
         return None
 
-    async def respond(self, user_message: str, session_id: str = "default", override_agent_id: Optional[str] = None) -> str:
+    async def respond(
+        self,
+        user_message: str,
+        session_id: str = "default",
+        override_agent_id: Optional[str] = None,
+        buyer_subject: Optional[str] = None,
+    ) -> str:
         """Sends chat request to OpenRouter LLM model with memory context and system prompt."""
         if not self.api_key:
             return "Error: OPENROUTER_API_KEY is not set in the .env configuration."
 
         from backend.governance import BudgetExceededError, BudgetGuard, LLM_CALL_ESTIMATE_USD, budget_session
         budget_session.set(session_id)
+        buyer_reset = _billing_buyer.set(buyer_subject) if buyer_subject is not None else None
         token = None
         try:
             token = BudgetGuard.check(session_id, LLM_CALL_ESTIMATE_USD)
         except BudgetExceededError as budget_err:
+            if buyer_reset is not None:
+                _billing_buyer.reset(buyer_reset)
             return str(budget_err)
         try:
             return await self._respond_after_budget(user_message, session_id, override_agent_id)
         finally:
             BudgetGuard.release(token)
+            if buyer_reset is not None:
+                _billing_buyer.reset(buyer_reset)
 
     async def _respond_after_budget(self, user_message: str, session_id: str, override_agent_id: Optional[str]) -> str:
         # IMMEDIATE persistence of user message to prevent session loss on UI refresh
@@ -1268,7 +1293,7 @@ class JarvisAgent:
                     from backend.database import BUILTIN_TOOL_SKILL_MAP
                     
                     billing = get_billing_adapter()
-                    user_id = "default_user"  # Single-tenant fallback for now
+                    user_id = billing_buyer_subject()
                     
                     for tool_call in tool_calls:
                         tool_name = tool_call.get("function", {}).get("name")
@@ -2452,7 +2477,7 @@ class JarvisAgent:
                     from backend.marketplace.billing_adapter import get_billing_adapter
                     
                     billing = get_billing_adapter()
-                    user_id = "default_user"  # Single-tenant fallback for now
+                    user_id = billing_buyer_subject()
                     
                     for tool_call in tool_calls:
                         tool_name = tool_call.get("function", {}).get("name")

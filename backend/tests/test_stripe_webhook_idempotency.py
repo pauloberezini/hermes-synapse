@@ -257,6 +257,16 @@ def _drop_abort_trigger(db) -> None:
     db._execute("DROP TRIGGER IF EXISTS abort_stripe_install_test")
 
 
+def test_checkout_reference_with_extra_delimiter_is_ignored(webhook_secret: str) -> None:
+    import backend.database as db
+
+    session_id = "cs_delim_extra"
+    event = _checkout_event("evt_delim_extra", session_id, "buyer::a", "skill_delim_extra")
+    result = _deliver(event, webhook_secret)
+    assert result["status"] == "success"
+    assert _ledger_count(db, session_id) == 0
+
+
 @pytest.mark.parametrize("db_kind", DB_KINDS)
 def test_checkout_replay_is_one_ledger_row_and_one_install(db_kind: str, webhook_secret: str) -> None:
     import backend.database as db

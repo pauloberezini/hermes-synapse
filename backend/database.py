@@ -1082,6 +1082,25 @@ def install_stripe_webhook_schema(cursor) -> None:
             text = str(exc).lower()
             if "duplicate column" not in text and "already exists" not in text:
                 raise
+    # ponytail: claim token is released on Stripe error; stale after STRIPE_CONNECT_CLAIM_TTL_SECONDS
+    if "stripe_claim_token" not in cols:
+        try:
+            cursor.execute(
+                "ALTER TABLE marketplace_developers ADD COLUMN stripe_claim_token TEXT"
+            )
+        except Exception as exc:
+            text = str(exc).lower()
+            if "duplicate column" not in text and "already exists" not in text:
+                raise
+    if "stripe_claim_at" not in cols:
+        try:
+            cursor.execute(
+                "ALTER TABLE marketplace_developers ADD COLUMN stripe_claim_at BIGINT"
+            )
+        except Exception as exc:
+            text = str(exc).lower()
+            if "duplicate column" not in text and "already exists" not in text:
+                raise
     groups = _duplicate_stripe_reference_groups(cursor)
     if groups:
         _warn_skipped_stripe_reference_index(groups)
@@ -1339,6 +1358,10 @@ def init_db(force: bool = False):
             migrate_user_roles()
         except Exception as e:
             logger.warning("RBAC role migration skipped: %s", e)
+        try:
+            migrate_owner_ledger()
+        except Exception as exc:
+            logger.warning("owner ledger migration skipped (%s)", type(exc).__name__)
         try:
             from backend.auth import init_authz_provider
             init_authz_provider()
@@ -4761,6 +4784,52 @@ _STRIPE_ACCOUNT_ENABLE = """
 """
 
 
+def migrate_owner_ledger() -> int:
+    """Move default_user ledger rows to local-admin on a single-operator install.
+
+    A local-admin row with the same skill and reference is kept and the
+    default_user copy is removed so the purchase is not counted twice.
+    Returns how many rows changed owner. Logs that count only.
+    """
+    from backend.auth import single_operator_otp
+
+    if not single_operator_otp():
+        return 0
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    backend = _get_backend()
+    delete_sql = backend.translate_placeholder(
+        """
+        DELETE FROM marketplace_ledger
+        WHERE user_id = 'default_user'
+          AND reference_id IS NOT NULL
+          AND reference_id <> ''
+          AND EXISTS (
+            SELECT 1 FROM marketplace_ledger AS kept
+            WHERE kept.user_id = 'local-admin'
+              AND kept.skill_id = marketplace_ledger.skill_id
+              AND kept.reference_id = marketplace_ledger.reference_id
+          )
+        """
+    )
+    update_sql = backend.translate_placeholder(
+        "UPDATE marketplace_ledger SET user_id = 'local-admin' WHERE user_id = 'default_user'"
+    )
+    with backend.connect() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(delete_sql)
+            cur.execute(update_sql)
+            moved = int(cur.rowcount or 0)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    if moved:
+        logger.info("owner ledger rows moved=%s", moved)
+    return moved
+
+
 def db_apply_stripe_checkout(
     reference_id: str, user_id: str, skill_id: str, amount_usd: float
 ) -> bool:
@@ -4830,17 +4899,188 @@ def db_apply_stripe_account_updated(
     )
 
 
+# A fresh claim blocks other onboarding calls. After this many seconds the claim can be taken.
+STRIPE_CONNECT_CLAIM_TTL_SECONDS = 120
+
+
+class ConnectClaimInProgress(Exception):
+    """Another request holds a fresh Connect account claim."""
+
+
+_STORE_STRIPE_ACCOUNT = """
+    INSERT INTO marketplace_developers (developer_id, stripe_account_id, onboarding_complete)
+    VALUES (?, ?, ?)
+    ON CONFLICT(developer_id) DO UPDATE SET
+        stripe_account_id = CASE
+            WHEN marketplace_developers.stripe_account_id IS NULL
+              OR marketplace_developers.stripe_account_id = ''
+            THEN excluded.stripe_account_id
+            ELSE marketplace_developers.stripe_account_id
+        END,
+        onboarding_complete = CASE
+            WHEN marketplace_developers.stripe_account_id IS NULL
+              OR marketplace_developers.stripe_account_id = ''
+              OR marketplace_developers.stripe_account_id = excluded.stripe_account_id
+            THEN excluded.onboarding_complete
+            ELSE marketplace_developers.onboarding_complete
+        END
+"""
+
+_CLAIM_INSERT = """
+    INSERT INTO marketplace_developers (developer_id, stripe_account_id, onboarding_complete)
+    VALUES (?, '', 0)
+    ON CONFLICT(developer_id) DO NOTHING
+"""
+
+_CLAIM_SELECT = (
+    "SELECT stripe_account_id, stripe_claim_token, stripe_claim_at "
+    "FROM marketplace_developers WHERE developer_id = ?"
+)
+
+_CLAIM_SELECT_LOCK = _CLAIM_SELECT + " FOR UPDATE"
+
+_CLAIM_TAKE = """
+    UPDATE marketplace_developers
+    SET stripe_claim_token = ?, stripe_claim_at = ?
+    WHERE developer_id = ?
+      AND (stripe_account_id IS NULL OR stripe_account_id = '')
+"""
+
+_CLAIM_FINISH = """
+    UPDATE marketplace_developers
+    SET stripe_account_id = ?, stripe_claim_token = NULL, stripe_claim_at = NULL
+    WHERE developer_id = ?
+      AND stripe_claim_token = ?
+      AND (stripe_account_id IS NULL OR stripe_account_id = '')
+"""
+
+_CLAIM_RELEASE = """
+    UPDATE marketplace_developers
+    SET stripe_claim_token = NULL, stripe_claim_at = NULL
+    WHERE developer_id = ?
+      AND stripe_claim_token = ?
+      AND (stripe_account_id IS NULL OR stripe_account_id = '')
+"""
+
+
 def db_set_developer_stripe_account(developer_id: str, stripe_account_id: str, onboarding_complete: int = 0):
-    existing = db_get_developer_stripe_account(developer_id)
-    if existing is not None:
-        _execute("""
-            UPDATE marketplace_developers SET stripe_account_id = ?, onboarding_complete = ? WHERE developer_id = ?
-        """, (stripe_account_id, onboarding_complete, developer_id))
-    else:
-        _execute("""
-            INSERT INTO marketplace_developers (developer_id, stripe_account_id, onboarding_complete)
-            VALUES (?, ?, ?)
-        """, (developer_id, stripe_account_id, onboarding_complete))
+    """Store a Connect account id. A different non-empty id already stored is left as-is."""
+    _execute(_STORE_STRIPE_ACCOUNT, (developer_id, stripe_account_id, onboarding_complete))
+
+
+def _nonempty_account_id(value: object) -> str:
+    if isinstance(value, str) and value.strip():
+        return value
+    return ""
+
+
+def _developer_txn(work):
+    """Short write transaction. Does not call Stripe."""
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    backend = _get_backend()
+    sqlite = not isinstance(backend, PostgresBackend)
+    try:
+        with backend.connect() as conn:
+            if sqlite:
+                conn.isolation_level = None
+            cur = conn.cursor()
+            try:
+                if sqlite:
+                    cur.execute("BEGIN IMMEDIATE")
+                result = work(cur, backend, sqlite)
+                conn.commit()
+                return result
+            except ConnectClaimInProgress:
+                conn.commit()
+                raise
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+    except ConnectClaimInProgress:
+        raise
+    except DatabaseUnavailable:
+        raise
+    except Exception as exc:
+        wrapped = _wrap_db_failure(exc)
+        if wrapped is not None:
+            raise wrapped from exc
+        raise
+
+
+def _claim_row(cur, backend, sqlite: bool, developer_id: str):
+    sql = _CLAIM_SELECT if sqlite else _CLAIM_SELECT_LOCK
+    cur.execute(backend.translate_placeholder(sql), (developer_id,))
+    return cur.fetchone()
+
+
+def db_begin_connect_claim(developer_id: str) -> tuple[str, str]:
+    """Return ('ready', account_id) or ('claim', token).
+
+    Raises ConnectClaimInProgress when a fresh claim is already stored.
+    The transaction ends before the caller talks to Stripe.
+    """
+    import secrets
+
+    now = int(time.time())
+    token = secrets.token_hex(16)
+
+    def work(cur, backend, sqlite: bool):
+        cur.execute(backend.translate_placeholder(_CLAIM_INSERT), (developer_id,))
+        row = _claim_row(cur, backend, sqlite, developer_id)
+        stored = _nonempty_account_id(row[0] if row else None)
+        if stored:
+            return ("ready", stored)
+        claim_token = row[1] if row else None
+        claim_at = row[2] if row else None
+        fresh = False
+        if isinstance(claim_token, str) and claim_token and claim_at is not None:
+            try:
+                fresh = now - int(claim_at) < STRIPE_CONNECT_CLAIM_TTL_SECONDS
+            except (TypeError, ValueError):
+                fresh = False
+        if fresh:
+            raise ConnectClaimInProgress()
+        cur.execute(
+            backend.translate_placeholder(_CLAIM_TAKE),
+            (token, now, developer_id),
+        )
+        return ("claim", token)
+
+    return _developer_txn(work)
+
+
+def db_finish_connect_claim(developer_id: str, token: str, account_id: str) -> str:
+    """Store account_id only while this claim token still matches and the id is empty."""
+    if not isinstance(account_id, str) or not account_id.strip():
+        raise ValueError("stripe account id missing")
+
+    def work(cur, backend, sqlite: bool):
+        cur.execute(
+            backend.translate_placeholder(_CLAIM_FINISH),
+            (account_id, developer_id, token),
+        )
+        row = _claim_row(cur, backend, sqlite, developer_id)
+        stored = _nonempty_account_id(row[0] if row else None)
+        if stored:
+            return stored
+        raise ConnectClaimInProgress()
+
+    return _developer_txn(work)
+
+
+def db_release_connect_claim(developer_id: str, token: str) -> None:
+    """Drop this claim after Stripe fails, so a retry is not stuck until the timeout."""
+    def work(cur, backend, _sqlite: bool):
+        cur.execute(
+            backend.translate_placeholder(_CLAIM_RELEASE),
+            (developer_id, token),
+        )
+
+    _developer_txn(work)
 
 def db_get_skill_owner(skill_id: str) -> Optional[str]:
     rows = _execute("SELECT author FROM marketplace_skills WHERE id = ?", (skill_id,))

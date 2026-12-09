@@ -65,6 +65,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("hermes.main")
+from backend.marketplace.fees import validate_platform_fee_at_startup
+validate_platform_fee_at_startup()
 _stripe_webhook_secret_warned = False
 
 # Silence noisy third-party HTTP pollers (Telegram bot getUpdates, etc.)
@@ -1548,20 +1550,38 @@ async def get_skill_telemetry_api(skill_id: str):
 
 
 @app.post("/api/marketplace/skills/{skill_id}/checkout")
-async def checkout_skill_billing_api(request: Request, skill_id: str, redirect_url: str = "http://localhost:9119"):
+async def checkout_skill_billing_api(
+    request: Request,
+    skill_id: str,
+    redirect_url: str = "http://localhost:9119",
+    request_nonce: str | None = None,
+):
     """Generates payment checkout session via configured BillingAdapter (Phase 5)."""
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
+    from backend.identity import current_principal
     from backend.marketplace.billing_adapter import get_billing_adapter
+    subject = current_principal(request).subject
+    if "::" in subject or "::" in skill_id:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "invalid checkout reference"})
     adapter = get_billing_adapter()
-    session = await adapter.create_checkout_session(user_id="default_user", skill_id=skill_id, redirect_url=redirect_url)
+    session = await adapter.create_checkout_session(
+        user_id=subject,
+        skill_id=skill_id,
+        redirect_url=redirect_url,
+        request_nonce=request_nonce,
+    )
     return session
 @app.post("/api/marketplace/skills/{skill_id}/verify")
 async def verify_skill_billing_api(request: Request, skill_id: str, payload: Dict[str, Any]):
     """Verifies a newly purchased license or JWT token."""
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
+    from backend.identity import current_principal
     from backend.marketplace.billing_adapter import get_billing_adapter
     adapter = get_billing_adapter()
-    is_entitled = await adapter.check_entitlement(user_id="default_user", skill_id=skill_id)
+    is_entitled = await adapter.check_entitlement(
+        user_id=current_principal(request).subject,
+        skill_id=skill_id,
+    )
     if is_entitled:
         return {"status": "success", "entitled": True, "message": "License verified successfully"}
     else:
@@ -1589,8 +1609,11 @@ async def get_developer_earnings_api(developer_id: str):
 
 
 @app.get("/api/marketplace/billing/usage")
-async def get_billing_usage_api(user_id: str = "default_user"):
+async def get_billing_usage_api(request: Request, user_id: str | None = None):
     """Returns user billing usage and total spent across skills (Phase 5)."""
+    if not user_id:
+        from backend.identity import current_principal
+        user_id = current_principal(request).subject
     from backend.marketplace.payouts import payout_engine
     usage = await payout_engine.get_billing_usage(user_id)
     return {"status": "success", "data": usage}
@@ -1606,24 +1629,21 @@ async def developer_onboard_api(request: Request, developer_id: str = "default_u
         return JSONResponse(status_code=501, content={"status": "error", "message": "Stripe is not installed in this environment."})
     import os
     from fastapi.responses import JSONResponse
-    from backend.database import db_get_developer_stripe_account, db_set_developer_stripe_account
-    
+    from backend.database import ConnectClaimInProgress
+    from backend.marketplace.billing_adapter import ensure_developer_connect_account
+
     stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
     if not stripe.api_key:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Stripe is not configured on this server."})
-        
-    account_id = db_get_developer_stripe_account(developer_id)
-    if not account_id:
-        account = stripe.Account.create(
-            type="express",
-            capabilities={
-                "card_payments": {"requested": True},
-                "transfers": {"requested": True},
-            }
+
+    try:
+        account_id = ensure_developer_connect_account(developer_id)
+    except ConnectClaimInProgress:
+        return JSONResponse(
+            status_code=409,
+            content={"status": "retry"},
+            headers={"Retry-After": "2"},
         )
-        account_id = account.id
-        db_set_developer_stripe_account(developer_id, account_id, 0)
-        
     account_link = stripe.AccountLink.create(
         account=account_id,
         refresh_url=redirect_url + "?onboard=refresh",
@@ -1735,8 +1755,9 @@ async def stripe_webhook_api(request: Request):
             session_id = session.get("id")
             if not isinstance(session_id, str):
                 return _ignore_event()
-            if isinstance(client_ref, str) and "::" in client_ref and session_id:
-                user_id, skill_id = client_ref.split("::", 1)
+            parts = client_ref.split("::") if isinstance(client_ref, str) else []
+            if len(parts) == 2 and parts[0] and parts[1] and session_id:
+                user_id, skill_id = parts
                 # Session id, not event id: redelivery keeps it, and existing rows already store it.
                 checkout_args = (session_id, user_id, skill_id, amount_usd)
 
@@ -2529,7 +2550,7 @@ async def websocket_endpoint(websocket: WebSocket):
         await _deny_ws(policy=True)
         return
     try:
-        ok, _principal = await await_with_db_deadline(
+        ok, principal = await await_with_db_deadline(
             authenticate_request, token, timeout=auth_lookup_timeout_s()
         )
     except DatabaseUnavailable:
@@ -2538,6 +2559,7 @@ async def websocket_endpoint(websocket: WebSocket):
     if not ok:
         await _deny_ws(policy=True)
         return
+    buyer_subject_box = [principal.subject if principal is not None else ""]
 
     await manager.connect(websocket)
     closing = False
@@ -2607,9 +2629,11 @@ async def websocket_endpoint(websocket: WebSocket):
 
         async def _session_ok(required_role: str) -> str:
             try:
-                ok, _principal = await await_with_db_deadline(
+                ok, principal = await await_with_db_deadline(
                     authenticate_request, token, timeout=auth_lookup_timeout_s()
                 )
+                if principal is not None and principal.subject:
+                    buyer_subject_box[0] = principal.subject
                 if not ok:
                     await _close_ws(WS_CLOSE_POLICY, "policy")
                     return "closed"
@@ -2648,7 +2672,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 "chat_id": chat_id,
                 "timestamp": datetime.now(timezone.utc).isoformat()
             })
-            response_text = await agent_instance.respond(agent_text, session_id=chat_id)
+            from backend.agent import _billing_buyer
+            buyer_reset = _billing_buyer.set(item.get("buyer_subject") or None)
+            try:
+                response_text = await agent_instance.respond(agent_text, session_id=chat_id)
+            finally:
+                _billing_buyer.reset(buyer_reset)
             if closing:
                 return
             if chat_id.startswith("chat_"):
@@ -2840,6 +2869,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         "display_text": display_text,
                         "agent_text": agent_text,
                         "required_role": required_role,
+                        "buyer_subject": buyer_subject_box[0],
                     })
                     _ensure_pump()
             except Exception as e:

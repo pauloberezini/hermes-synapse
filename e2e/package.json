@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "playwright test",
-    "test:smoke": "playwright test tests/smoke.spec.ts tests/gateway-approval.spec.ts",
+    "test:smoke": "playwright test tests/smoke.spec.ts tests/gateway-approval.spec.ts tests/paid-skill-access.spec.ts",
     "test:llm": "playwright test tests/llm-chat.spec.ts",
     "typecheck": "tsc --noEmit"
   },
