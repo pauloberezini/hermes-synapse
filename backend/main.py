@@ -1560,9 +1560,12 @@ async def checkout_skill_billing_api(
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
     from backend.identity import current_principal
     from backend.marketplace.billing_adapter import get_billing_adapter
+    subject = current_principal(request).subject
+    if "::" in subject or "::" in skill_id:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "invalid checkout reference"})
     adapter = get_billing_adapter()
     session = await adapter.create_checkout_session(
-        user_id=current_principal(request).subject,
+        user_id=subject,
         skill_id=skill_id,
         redirect_url=redirect_url,
         request_nonce=request_nonce,
@@ -1752,8 +1755,9 @@ async def stripe_webhook_api(request: Request):
             session_id = session.get("id")
             if not isinstance(session_id, str):
                 return _ignore_event()
-            if isinstance(client_ref, str) and "::" in client_ref and session_id:
-                user_id, skill_id = client_ref.split("::", 1)
+            parts = client_ref.split("::") if isinstance(client_ref, str) else []
+            if len(parts) == 2 and parts[0] and parts[1] and session_id:
+                user_id, skill_id = parts
                 # Session id, not event id: redelivery keeps it, and existing rows already store it.
                 checkout_args = (session_id, user_id, skill_id, amount_usd)
 

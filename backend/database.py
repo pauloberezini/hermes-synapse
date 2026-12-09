@@ -1359,6 +1359,10 @@ def init_db(force: bool = False):
         except Exception as e:
             logger.warning("RBAC role migration skipped: %s", e)
         try:
+            migrate_owner_ledger()
+        except Exception as exc:
+            logger.warning("owner ledger migration skipped (%s)", type(exc).__name__)
+        try:
             from backend.auth import init_authz_provider
             init_authz_provider()
         except Exception:
@@ -4778,6 +4782,52 @@ _STRIPE_ACCOUNT_ENABLE = """
     WHERE stripe_account_id = ?
       AND COALESCE(onboarding_complete, 0) = 0
 """
+
+
+def migrate_owner_ledger() -> int:
+    """Move default_user ledger rows to local-admin on a single-operator install.
+
+    A local-admin row with the same skill and reference is kept and the
+    default_user copy is removed so the purchase is not counted twice.
+    Returns how many rows changed owner. Logs that count only.
+    """
+    from backend.auth import single_operator_otp
+
+    if not single_operator_otp():
+        return 0
+    if db_is_down():
+        raise DatabaseUnavailable("database unavailable")
+    backend = _get_backend()
+    delete_sql = backend.translate_placeholder(
+        """
+        DELETE FROM marketplace_ledger
+        WHERE user_id = 'default_user'
+          AND reference_id IS NOT NULL
+          AND reference_id <> ''
+          AND EXISTS (
+            SELECT 1 FROM marketplace_ledger AS kept
+            WHERE kept.user_id = 'local-admin'
+              AND kept.skill_id = marketplace_ledger.skill_id
+              AND kept.reference_id = marketplace_ledger.reference_id
+          )
+        """
+    )
+    update_sql = backend.translate_placeholder(
+        "UPDATE marketplace_ledger SET user_id = 'local-admin' WHERE user_id = 'default_user'"
+    )
+    with backend.connect() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(delete_sql)
+            cur.execute(update_sql)
+            moved = int(cur.rowcount or 0)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    if moved:
+        logger.info("owner ledger rows moved=%s", moved)
+    return moved
 
 
 def db_apply_stripe_checkout(

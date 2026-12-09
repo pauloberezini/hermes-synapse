@@ -101,10 +101,13 @@ class StripeBillingAdapter(BaseBillingAdapter):
         rows = _execute("SELECT price_type FROM marketplace_skills WHERE id = ?", (skill_id,))
         if rows and rows[0][0] == 'free':
             return True
-        # Check ledger
+        from backend.marketplace.subjects import owner_subject_aliases
+
+        aliases = tuple(sorted(owner_subject_aliases(user_id)))
+        marks = ",".join(["?"] * len(aliases))
         purchase = _execute(
-            "SELECT id FROM marketplace_ledger WHERE user_id = ? AND skill_id = ? AND transaction_type = 'purchase'",
-            (user_id, skill_id)
+            f"SELECT id FROM marketplace_ledger WHERE user_id IN ({marks}) AND skill_id = ? AND transaction_type = 'purchase'",
+            (*aliases, skill_id),
         )
         return len(purchase) > 0
 

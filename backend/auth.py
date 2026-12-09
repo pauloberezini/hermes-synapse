@@ -519,6 +519,16 @@ def _owner_email_env() -> str:
     return (os.environ.get("HERMES_OWNER_EMAIL") or "").strip().lower()
 
 
+def single_operator_otp() -> bool:
+    """OTP sign-in is local-admin. A pinned owner or team mode is not."""
+    if _owner_email_env():
+        return False
+    solo = (os.environ.get("HERMES_SOLO_MODE") or "").strip().lower()
+    if solo in {"0", "false", "no"}:
+        return False
+    return True
+
+
 def _invalidate_role_cache(user_id: str) -> None:
     _role_cache.pop(user_id, None)
 

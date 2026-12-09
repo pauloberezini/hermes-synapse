@@ -383,6 +383,45 @@ def test_checkout_keys_differ_by_authenticated_subject(monkeypatch: pytest.Monke
     assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
 
 
+def test_checkout_rejects_delimiter_in_subject_or_skill(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stripe
+    from fastapi.testclient import TestClient
+
+    from backend.auth import create_session, ensure_user
+    from backend.main import app
+
+    import backend.database as db
+
+    author = "dev_delim"
+    skill = "skill_delim"
+    _skill(db, skill, author)
+    db.db_set_developer_stripe_account(author, "acct_delim", 1)
+    bad_skill = "skill::delim"
+    _skill(db, bad_skill, author, price=1.19)
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_local_not_a_real_key")
+    calls: list[dict] = []
+
+    def _create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(id="cs_delim", url="https://checkout.test/delim")
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", _create)
+    with TestClient(app) as client:
+        ensure_user("buyer::a", role="admin")
+        ensure_user("local-admin", role="admin")
+        bad_subject = client.post(
+            f"/api/marketplace/skills/{skill}/checkout?redirect_url=https://app.example/return&request_nonce=n1",
+            headers={"Authorization": f"Bearer {create_session(subject='buyer::a')}"},
+        )
+        bad_id = client.post(
+            f"/api/marketplace/skills/{bad_skill}/checkout?redirect_url=https://app.example/return&request_nonce=n2",
+            headers={"Authorization": f"Bearer {create_session(subject='local-admin')}"},
+        )
+    assert bad_subject.status_code == 400
+    assert bad_id.status_code == 400
+    assert calls == []
+
+
 @pytest.mark.asyncio
 async def test_checkout_key_changes_when_display_name_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     import stripe

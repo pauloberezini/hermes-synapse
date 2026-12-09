@@ -59,9 +59,13 @@ class PayoutEngine:
         """
         Calculate total amount spent by a user.
         """
+        from backend.marketplace.subjects import owner_subject_aliases
+
+        aliases = tuple(sorted(owner_subject_aliases(user_id)))
+        marks = ",".join(["?"] * len(aliases))
         ledger_entries = _execute(
-            "SELECT skill_id, SUM(amount_usd) as total_spent FROM marketplace_ledger WHERE user_id = ? AND transaction_type IN ('payment', 'purchase') GROUP BY skill_id",
-            (user_id,)
+            f"SELECT skill_id, SUM(amount_usd) as total_spent FROM marketplace_ledger WHERE user_id IN ({marks}) AND transaction_type IN ('payment', 'purchase') GROUP BY skill_id",
+            aliases,
         )
         
         total_spent = 0.0
