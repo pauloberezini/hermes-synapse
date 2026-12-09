@@ -544,3 +544,41 @@ def test_stale_connect_claim_can_be_taken(
         assert result["status"] == "success"
         assert len(calls) == 1
         assert _stored_account(db, dev) == "acct_after_stale"
+
+
+def test_payout_net_equals_sum_of_stripe_transfers() -> None:
+    """Fee is floored per purchase, then summed. 5 x 119 cents -> net 540."""
+    import random
+
+    from backend.marketplace.fees import split_fee_cents
+    from backend.marketplace.payouts import payout_engine
+
+    import backend.database as db
+
+    author = "dev_fee_rows"
+    skill = "skill_fee_rows"
+    _skill(db, skill, author, price=1.19)
+    db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", (skill,))
+    cents = [119, 119, 119, 119, 119]
+    for amount in cents:
+        _ledger(db, "buyer_fee_rows", skill, amount / 100, "purchase")
+
+    async def _earn():
+        return await payout_engine.get_developer_earnings(author)
+
+    earnings = asyncio.run(_earn())
+    expected = sum(split_fee_cents(c)[1] for c in cents)
+    assert expected == 540
+    assert int(round(earnings["total_earnings_usd"] * 100)) == expected
+
+    skill_r = "skill_fee_random"
+    _skill(db, skill_r, author, price=1.0)
+    db._execute("DELETE FROM marketplace_ledger WHERE skill_id = ?", (skill_r,))
+    rng = random.Random(72)
+    random_cents = [rng.randint(1, 5000) for _ in range(8)]
+    for amount in random_cents:
+        _ledger(db, "buyer_fee_rows", skill_r, amount / 100, "purchase")
+    earnings_r = asyncio.run(_earn())
+    by_skill = {row["skill_id"]: row for row in earnings_r["skills_breakdown"]}
+    expected_r = sum(split_fee_cents(c)[1] for c in random_cents)
+    assert int(round(by_skill[skill_r]["net_earnings"] * 100)) == expected_r

@@ -65,6 +65,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("hermes.main")
+from backend.marketplace.fees import validate_platform_fee_at_startup
+validate_platform_fee_at_startup()
 _stripe_webhook_secret_warned = False
 
 # Silence noisy third-party HTTP pollers (Telegram bot getUpdates, etc.)
@@ -1570,9 +1572,13 @@ async def checkout_skill_billing_api(
 async def verify_skill_billing_api(request: Request, skill_id: str, payload: Dict[str, Any]):
     """Verifies a newly purchased license or JWT token."""
     _require_rbac_role(request, "admin", "Marketplace changes require admin role")
+    from backend.identity import current_principal
     from backend.marketplace.billing_adapter import get_billing_adapter
     adapter = get_billing_adapter()
-    is_entitled = await adapter.check_entitlement(user_id="default_user", skill_id=skill_id)
+    is_entitled = await adapter.check_entitlement(
+        user_id=current_principal(request).subject,
+        skill_id=skill_id,
+    )
     if is_entitled:
         return {"status": "success", "entitled": True, "message": "License verified successfully"}
     else:
@@ -1600,8 +1606,11 @@ async def get_developer_earnings_api(developer_id: str):
 
 
 @app.get("/api/marketplace/billing/usage")
-async def get_billing_usage_api(user_id: str = "default_user"):
+async def get_billing_usage_api(request: Request, user_id: str | None = None):
     """Returns user billing usage and total spent across skills (Phase 5)."""
+    if not user_id:
+        from backend.identity import current_principal
+        user_id = current_principal(request).subject
     from backend.marketplace.payouts import payout_engine
     usage = await payout_engine.get_billing_usage(user_id)
     return {"status": "success", "data": usage}
@@ -2537,7 +2546,7 @@ async def websocket_endpoint(websocket: WebSocket):
         await _deny_ws(policy=True)
         return
     try:
-        ok, _principal = await await_with_db_deadline(
+        ok, principal = await await_with_db_deadline(
             authenticate_request, token, timeout=auth_lookup_timeout_s()
         )
     except DatabaseUnavailable:
@@ -2546,6 +2555,7 @@ async def websocket_endpoint(websocket: WebSocket):
     if not ok:
         await _deny_ws(policy=True)
         return
+    buyer_subject_box = [principal.subject if principal is not None else ""]
 
     await manager.connect(websocket)
     closing = False
@@ -2615,9 +2625,11 @@ async def websocket_endpoint(websocket: WebSocket):
 
         async def _session_ok(required_role: str) -> str:
             try:
-                ok, _principal = await await_with_db_deadline(
+                ok, principal = await await_with_db_deadline(
                     authenticate_request, token, timeout=auth_lookup_timeout_s()
                 )
+                if principal is not None and principal.subject:
+                    buyer_subject_box[0] = principal.subject
                 if not ok:
                     await _close_ws(WS_CLOSE_POLICY, "policy")
                     return "closed"
@@ -2656,7 +2668,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 "chat_id": chat_id,
                 "timestamp": datetime.now(timezone.utc).isoformat()
             })
-            response_text = await agent_instance.respond(agent_text, session_id=chat_id)
+            from backend.agent import _billing_buyer
+            buyer_reset = _billing_buyer.set(item.get("buyer_subject") or None)
+            try:
+                response_text = await agent_instance.respond(agent_text, session_id=chat_id)
+            finally:
+                _billing_buyer.reset(buyer_reset)
             if closing:
                 return
             if chat_id.startswith("chat_"):
@@ -2848,6 +2865,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         "display_text": display_text,
                         "agent_text": agent_text,
                         "required_role": required_role,
+                        "buyer_subject": buyer_subject_box[0],
                     })
                     _ensure_pump()
             except Exception as e:

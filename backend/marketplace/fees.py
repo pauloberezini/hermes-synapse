@@ -1,6 +1,9 @@
 """Platform fee in integer basis points. One rounding rule for every money path."""
 
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 PLATFORM_FEE_BPS = 1000
 
@@ -17,6 +20,15 @@ def platform_fee_bps() -> int:
     if value < 0 or value > 10000:
         raise ValueError("PLATFORM_FEE_BPS")
     return value
+
+
+def validate_platform_fee_at_startup() -> int:
+    """Fail fast when PLATFORM_FEE_BPS is not an integer from 0 to 10000."""
+    try:
+        return platform_fee_bps()
+    except ValueError:
+        logger.error("PLATFORM_FEE_BPS must be an integer from 0 to 10000")
+        raise
 
 
 def usd_to_cents(amount: float) -> int:

@@ -20,19 +20,25 @@ class PayoutEngine:
         skill_ids = [s["id"] if isinstance(s, dict) else s[0] for s in skills]
         placeholders = ",".join(["?"] * len(skill_ids))
         
-        # One row has one transaction_type, so a payment row is not also a purchase row.
+        # One row has one transaction_type. Fee is floored per row, then summed.
         ledger_entries = _execute(
-            f"SELECT skill_id, SUM(amount_usd) as gross_revenue FROM marketplace_ledger WHERE skill_id IN ({placeholders}) AND transaction_type IN ('payment', 'purchase') GROUP BY skill_id",
+            f"SELECT skill_id, amount_usd FROM marketplace_ledger WHERE skill_id IN ({placeholders}) AND transaction_type IN ('payment', 'purchase')",
             (*skill_ids,)
         )
-        
-        total_earnings = 0
-        breakdown = []
+
+        totals: dict[str, list[int]] = {}
         for entry in ledger_entries:
             skill_id = entry["skill_id"] if isinstance(entry, dict) else entry[0]
-            gross = entry["gross_revenue"] if isinstance(entry, dict) else entry[1]
-            gross_cents = usd_to_cents(float(gross or 0.0))
+            amount = entry["amount_usd"] if isinstance(entry, dict) else entry[1]
+            gross_cents = usd_to_cents(float(amount or 0.0))
             _fee_cents, net_cents = split_fee_cents(gross_cents)
+            bucket = totals.setdefault(str(skill_id), [0, 0])
+            bucket[0] += gross_cents
+            bucket[1] += net_cents
+
+        total_earnings = 0
+        breakdown = []
+        for skill_id, (gross_cents, net_cents) in totals.items():
             total_earnings += net_cents
             breakdown.append({
                 "skill_id": skill_id,

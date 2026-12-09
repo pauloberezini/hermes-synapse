@@ -178,6 +178,8 @@ jobs:
             echo "TELEGRAM_CHAT_ID="
             echo "HF_TOKEN="
             echo "HUGGING_FACE_HUB_TOKEN="
+            echo "STRIPE_SECRET_KEY=sk_test_ci_not_a_real_key"
+            echo "STRIPE_WEBHOOK_SECRET=whsec_ci_not_a_real_secret"
           } > .env
 
       - name: Start stack (gateway override publishes :8000)

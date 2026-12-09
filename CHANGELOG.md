@@ -7,7 +7,8 @@ All notable changes to **Hermes (Jarvis)** will be documented in this file.
 ## 🚀 [Unreleased]
 
 - **Upgrade note:** Developer earnings and billing usage now include ledger rows of type `purchase` as well as `payment`. Totals can rise for accounts that already have purchase rows. No schema change.
-- **Upgrade note:** Reported developer net earnings are 90% of gross (`PLATFORM_FEE_BPS` default 1000). They were 85%. Set `PLATFORM_FEE_BPS` to an integer from 0 through 10000 to override.
+- **Upgrade note:** Reported developer net earnings are 90% of gross (`PLATFORM_FEE_BPS` default 1000). They were 85%. The fee is floored on each purchase, then summed. Set `PLATFORM_FEE_BPS` to an integer from 0 through 10000 to override. An invalid value stops the process at startup.
+- **Upgrade note:** Checkout and entitlement now use the signed-in subject. Purchases already stored as `default_user` are left unchanged. A single-user session whose subject is `default_user` still matches those rows. A multi-user install that needs those rows on a real subject can run this once, only for the person who made the purchases: `UPDATE marketplace_ledger SET user_id = '<buyer_subject>' WHERE user_id = 'default_user' AND transaction_type = 'purchase' AND provider = 'stripe';`
 - **Upgrade note:** Connect onboarding adds `marketplace_developers.stripe_claim_token` and `stripe_claim_at`. A second onboarding request while a claim is under 120 seconds old returns 409. Reverse with `ALTER TABLE marketplace_developers DROP COLUMN stripe_claim_token` and `ALTER TABLE marketplace_developers DROP COLUMN stripe_claim_at`.
 
 - **Upgrade note:** On first start after upgrading, unless `rbac_role_source_migrated` is set, a one-time migration sets the owner to admin and downgrades all other existing users to viewer, including anyone who was previously an implicit admin through OTP. Set `rbac_role_source_migrated` and check roles before deploying.

@@ -34,4 +34,22 @@ describe('marketplace checkout nonce', () => {
     expect(nonceOf(urls[0])).toBeTruthy();
     expect(nonceOf(urls[0])).not.toBe(nonceOf(urls[1]));
   });
+
+  it('still sends a nonce when randomUUID is unavailable', async () => {
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ checkout_url: 'https://pay.test/c' }), { status: 200 });
+    });
+    const spy = vi.spyOn(crypto, 'randomUUID').mockImplementation(() => {
+      throw new Error('insecure context');
+    });
+    try {
+      const res = await requestCheckout('skill_paid', 'https://app.example/back', fetchImpl as unknown as typeof fetch);
+      expect(res.ok).toBe(true);
+      expect(nonceOf(urls[0])).toMatch(/^[0-9a-f-]{8,}$/i);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
